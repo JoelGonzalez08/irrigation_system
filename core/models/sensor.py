@@ -1,4 +1,4 @@
-"""Modelos de Sensores siguiendo el Diagrama de Clases UML del proyecto."""
+"""Modelos de Sensores siguiendo el Diagrama de Clases UML y la Ecuación (1) de calibración."""
 from abc import ABC, abstractmethod
 from typing import Optional
 from uuid import UUID, uuid4
@@ -21,6 +21,7 @@ class Sensor(ABC):
         valor_calibrado = self.procesar_valor(valor_crudo)
         lectura = LecturaSensor(
             sensor_id=self.sensor_id,
+            tipo_variable=self.tipo,
             valor=round(valor_calibrado, 2),
             unidad_medida=self.unidad_medida
         )
@@ -38,22 +39,47 @@ class Sensor(ABC):
 
 
 class SensorHumedadSuelo(Sensor):
-    """Sensor de humedad volumétrica del sustrato (%)."""
+    """Sensor capacitivo analógico de humedad del suelo con calibración por Ecuación (1)."""
 
-    def __init__(self, calibracion_offset: float = 0.0, sensor_id: Optional[str] = None):
-        super().__init__(tipo="HumedadSuelo", unidad_medida="%", calibracion_offset=calibracion_offset, sensor_id=sensor_id)
+    def __init__(
+        self,
+        r_seco_rs: float = 3200.0,
+        r_saturacion_rh: float = 1350.0,
+        calibracion_offset: float = 0.0,
+        sensor_id: Optional[str] = None
+    ):
+        super().__init__(tipo="humedad_suelo", unidad_medida="%", calibracion_offset=calibracion_offset, sensor_id=sensor_id)
+        self.r_seco = r_seco_rs
+        self.r_saturacion = r_saturacion_rh
+
+    def calibrar_referencias(self, r_seco: float, r_saturacion: float):
+        """Permite actualizar en caliente los dos puntos de referencia físicos (Rs, Rh)."""
+        if r_seco <= r_saturacion:
+            raise ValueError("La lectura en seco (Rs) debe ser mayor que la de saturación (Rh).")
+        self.r_seco = r_seco
+        self.r_saturacion = r_saturacion
 
     def procesar_valor(self, valor_crudo: float) -> float:
-        """Aplica el offset y asegura que el porcentaje se mantenga entre 0% y 100%."""
-        val = valor_crudo + self.calibracion_offset
-        return max(0.0, min(100.0, val))
+        """Aplica la Ecuación (1): H = min(100, max(0, 100 * (Rs - R) / (Rs - Rh)))."""
+        # Si el valor ya viene en porcentaje (0-100), solo aplicar offset
+        if 0.0 <= valor_crudo <= 100.0 and self.r_seco == 100.0:
+            val = valor_crudo + self.calibracion_offset
+            return min(100.0, max(0.0, val))
+
+        denominador = self.r_seco - self.r_saturacion
+        if denominador == 0:
+            return 0.0
+
+        h_calc = 100.0 * (self.r_seco - valor_crudo) / denominador
+        h_calibrado = h_calc + self.calibracion_offset
+        return min(100.0, max(0.0, h_calibrado))
 
 
 class SensorTemperatura(Sensor):
-    """Sensor de temperatura ambiental (°C)."""
+    """Sensor DHT22 de temperatura ambiental (°C)."""
 
     def __init__(self, calibracion_offset: float = 0.0, sensor_id: Optional[str] = None):
-        super().__init__(tipo="Temperatura", unidad_medida="°C", calibracion_offset=calibracion_offset, sensor_id=sensor_id)
+        super().__init__(tipo="temperatura", unidad_medida="°C", calibracion_offset=calibracion_offset, sensor_id=sensor_id)
 
     def procesar_valor(self, valor_crudo: float) -> float:
         """Aplica la corrección por offset térmico."""
@@ -61,12 +87,19 @@ class SensorTemperatura(Sensor):
 
 
 class SensorLuz(Sensor):
-    """Sensor de radiación lumínica / LDR (Lux)."""
+    """Sensor LDR con divisor resistivo (Tabla 5: relativa normalizada [0, 1] o Lux)."""
 
-    def __init__(self, calibracion_offset: float = 0.0, sensor_id: Optional[str] = None):
-        super().__init__(tipo="Luz", unidad_medida="lux", calibracion_offset=calibracion_offset, sensor_id=sensor_id)
+    def __init__(self, normalizado_0_1: bool = True, calibracion_offset: float = 0.0, sensor_id: Optional[str] = None):
+        unidad = "relativa" if normalizado_0_1 else "lux"
+        super().__init__(tipo="luminosidad", unidad_medida=unidad, calibracion_offset=calibracion_offset, sensor_id=sensor_id)
+        self.normalizado_0_1 = normalizado_0_1
 
     def procesar_valor(self, valor_crudo: float) -> float:
-        """Asegura valores positivos de lux."""
-        val = valor_crudo + self.calibracion_offset
-        return max(0.0, val)
+        """Normaliza entre [0, 1] si proviene del ADC de 12 bits [0, 4095]."""
+        if self.normalizado_0_1:
+            if valor_crudo > 1.0:
+                val = valor_crudo / 4095.0
+            else:
+                val = valor_crudo
+            return min(1.0, max(0.0, val + self.calibracion_offset))
+        return max(0.0, valor_crudo + self.calibracion_offset)

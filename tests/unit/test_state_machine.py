@@ -15,7 +15,17 @@ from core.strategies import EstrategiaUmbralFija
 @pytest.fixture
 def controlador_setup():
     """Crea una instancia configurada de ControladorRiego."""
-    zona = ZonaCultivo(nombre_zona="Zona Test", especie="Albahaca", umbral_critico_minimo=40.0)
+    zona = ZonaCultivo(
+        nombre_zona="Zona Test",
+        especie="Albahaca",
+        humedad_critica_hc=40.0,
+        banda_optima_hmin=60.0,
+        banda_optima_hmax=75.0,
+        duracion_min_tmin=5,
+        duracion_max_tmax=25,
+        intervalo_min_delta_minutos=0.0,  # 0 para pruebas inmediatas
+        caudal_bomba_q_ml_s=25.0
+    )
     actuador = Actuador(limite_seguridad_segundos=15)
     estrategia = EstrategiaUmbralFija(umbral_minimo=40.0, duracion_segundos=5)
 
@@ -73,11 +83,11 @@ def test_controlador_riego_manual(controlador_setup):
 
     # Intentar regar manualmente en modo automático debe lanzar error de dominio
     with pytest.raises(IrrigationDomainError):
-        controlador.ejecutar_ciclo_riego_manual(duracion_segundos=4)
+        controlador.ejecutar_ciclo_riego_manual(duracion_segundos=5)
 
     # Conmutar a manual y ejecutar
     controlador.alternar_modo(modo_manual=True)
-    exito = controlador.ejecutar_ciclo_riego_manual(duracion_segundos=4)
+    exito = controlador.ejecutar_ciclo_riego_manual(duracion_segundos=5)
     assert exito is True
     assert controlador.actuador.estado_actual is True
     assert controlador.subestado_manual == SubestadoManual.RIEGO_MANUAL_ACTIVO
@@ -103,7 +113,7 @@ def test_parada_de_emergencia(controlador_setup):
 
     # Debe rechazar operaciones durante la emergencia
     with pytest.raises(EmergencyStopActiveError):
-        controlador.ejecutar_ciclo_riego_manual(duracion_segundos=3)
+        controlador.ejecutar_ciclo_riego_manual(duracion_segundos=5)
 
     with pytest.raises(EmergencyStopActiveError):
         controlador.alternar_modo(modo_manual=False)
