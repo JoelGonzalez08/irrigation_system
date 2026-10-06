@@ -48,8 +48,11 @@ coverage.xml
 *.db
 *.sqlite3
 data/*.db
+*.joblib
+data/*.joblib
 logs/
 *.log
+
 
 # IDEs
 .vscode/
