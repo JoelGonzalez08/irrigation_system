@@ -7,13 +7,13 @@
 
 ---
 
-## 📖 Descripción del Proyecto
+## Descripción del Proyecto
 
 Sistema ciberfísico para la optimización del recurso hídrico en cultivos bajo cubierta mediante automatización IoT y un agente de decisión inteligente (*RAG + LLM*). El sistema supera los esquemas reactivos convencionales (*riego por umbral fijo*) incorporando análisis predictivo de dinámicas ambientales y directrices agronómicas de referencia (**FAO-56**).
 
 ---
 
-## 🏗️ Arquitectura del Software
+## Arquitectura del Software
 
 El sistema sigue una **Arquitectura en Capas Limpia (Clean Layered Architecture)**:
 
@@ -36,7 +36,7 @@ irrigation_system/
 
 ---
 
-## 🚀 Inicio Rápido (Entorno Local)
+## Inicio Rápido (Entorno Local)
 
 ### 1. Activar el Entorno Virtual
 
