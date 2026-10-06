@@ -399,11 +399,78 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._log_mensaje("Parada de emergencia restablecida por el operador.")
 
 
-def lanzar_panel_hmi(controlador: ControladorRiego, repositorio: Optional[RepositorioOperativo] = None):
+def lanzar_panel_hmi(
+    controlador: ControladorRiego,
+    bridge_senales: Optional[TelemetriaSignalBridge] = None,
+    repositorio: Optional[RepositorioOperativo] = None
+):
     """Punto de entrada para ejecutar la interfaz gráfica PySide6."""
     app = QtWidgets.QApplication.instance()
     if not app:
         app = QtWidgets.QApplication(sys.argv)
-    ventana = IrrigationHMIMainWindow(controlador=controlador, repositorio=repositorio)
+    ventana = IrrigationHMIMainWindow(
+        controlador=controlador,
+        bridge_senales=bridge_senales,
+        repositorio=repositorio
+    )
     ventana.show()
     return app.exec()
+
+
+if __name__ == "__main__":
+    from config import settings
+    from core.models import Actuador, ZonaCultivo
+    from core.strategies import EstrategiaPredictiva
+    from infrastructure.persistence import RepositorioOperativo
+    from simulator.virtual_esp32 import VirtualESP32
+
+    # 1. Asegurar bases de datos SQLite en modo WAL
+    repo = RepositorioOperativo(db_path=settings.DB_OPERATIVA_PATH, enable_wal=settings.SQLITE_ENABLE_WAL)
+
+    # 2. Configurar zona agroclimática y actuador
+    zona_demo = ZonaCultivo(
+        nombre_zona="Invernadero Experimental (Lechuga Bajo Cubierta)",
+        especie="Lactuca sativa L.",
+        humedad_critica_hc=40.0,
+        banda_optima_hmin=60.0,
+        banda_optima_hmax=75.0,
+        duracion_min_tmin=5,
+        duracion_max_tmax=30,
+        intervalo_min_delta_minutos=0.5,  # 30 segundos para demostración fluida
+        caudal_bomba_q_ml_s=25.0,
+        zona_id="ZONA-01"
+    )
+    bomba_demo = Actuador(tipo="BOMBA_RIEGO", pin_hardware=26, actuador_id="ACT-BOMBA-01")
+    zona_demo.agregar_actuador(bomba_demo)
+    repo.guardar_o_actualizar_zona(zona_demo)
+
+
+    # 3. Inicializar controlador FSM y bridge de señales Qt
+    controlador_demo = ControladorRiego(
+        zona=zona_demo,
+        actuador=bomba_demo,
+        estrategia=EstrategiaPredictiva(),
+        repositorio=repo
+    )
+    controlador_demo.iniciar_sistema()
+    bridge_demo = TelemetriaSignalBridge(controlador_demo)
+
+    # 4. Iniciar simulación de hardware en segundo plano para alimentar la interfaz en vivo
+    simulador = VirtualESP32(
+        nodo_id="ESP32-VIRTUAL-01",
+        zona_id="ZONA-01",
+        intervalo_muestreo_segundos=2.0
+    )
+
+    def on_telemetria_llegada(data: dict):
+        controlador_demo.recibir_telemetria(data)
+        bridge_demo.emitir_telemetria(data)
+
+    simulador.on_telemetry_callback = on_telemetria_llegada
+    simulador.start()
+
+    # 5. Ejecutar bucle principal de PySide6
+    codigo = lanzar_panel_hmi(controlador_demo, bridge_senales=bridge_demo, repositorio=repo)
+    simulador.stop()
+    sys.exit(codigo)
+
