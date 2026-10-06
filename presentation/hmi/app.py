@@ -459,13 +459,14 @@ if __name__ == "__main__":
 
     # 3. Inicializar controlador FSM y bridge de señales Qt
     controlador_demo = ControladorRiego(
-        zona=zona_demo,
+        zona_cultivo=zona_demo,
         actuador=bomba_demo,
-        estrategia=EstrategiaPredictiva(),
+        estrategia_inicial=EstrategiaPredictiva(),
         repositorio=repo
     )
     controlador_demo.iniciar_sistema()
     bridge_demo = TelemetriaSignalBridge(controlador_demo)
+
 
     # 4. Iniciar simulación de hardware en segundo plano para alimentar la interfaz en vivo
     simulador = VirtualESP32(

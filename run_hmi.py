@@ -48,13 +48,14 @@ def main():
 
     # 3. Controlador FSM y Bridge de Señales Qt
     controlador = ControladorRiego(
-        zona=zona,
+        zona_cultivo=zona,
         actuador=bomba,
-        estrategia=EstrategiaPredictiva(),
+        estrategia_inicial=EstrategiaPredictiva(),
         repositorio=repo
     )
     controlador.iniciar_sistema()
     bridge = TelemetriaSignalBridge(controlador)
+
 
     # 4. Simulador Virtual integrado (alimenta la interfaz con telemetría en tiempo real)
     simulador = VirtualESP32(

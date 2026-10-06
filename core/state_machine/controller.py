@@ -24,21 +24,30 @@ class ControladorRiego:
 
     def __init__(
         self,
-        zona_cultivo: ZonaCultivo,
+        zona_cultivo: Optional[ZonaCultivo] = None,
         estrategia_inicial: Optional[EstrategiaRiego] = None,
         actuador: Optional[Actuador] = None,
         on_estado_changed: Optional[Callable[[EstadoSistema, str], None]] = None,
-        on_evento_riego: Optional[Callable[[EventoRiego], None]] = None
+        on_evento_riego: Optional[Callable[[EventoRiego], None]] = None,
+        zona: Optional[ZonaCultivo] = None,
+        estrategia: Optional[EstrategiaRiego] = None,
+        repositorio: Optional[Any] = None
     ):
-        self.zona = zona_cultivo
+        self.zona = zona_cultivo or zona
+        if not self.zona:
+            raise ValueError("Debe especificarse una ZonaCultivo para el ControladorRiego.")
         self.actuador = actuador or Actuador(limite_seguridad_segundos=self.zona.t_max)
-        self.estrategia_activa: EstrategiaRiego = estrategia_inicial or EstrategiaUmbralFija(
-            umbral_minimo=self.zona.hc,
-            duracion_segundos=self.zona.t_min,
-            volumen_ml_estimado=self.zona.calcular_volumen(self.zona.t_min)
+        self.estrategia_activa: EstrategiaRiego = (
+            estrategia_inicial or estrategia or EstrategiaUmbralFija(
+                umbral_minimo=self.zona.hc,
+                duracion_segundos=self.zona.t_min,
+                volumen_ml_estimado=self.zona.calcular_volumen(self.zona.t_min)
+            )
         )
         self.on_estado_changed = on_estado_changed
         self.on_evento_riego = on_evento_riego
+        self.repositorio = repositorio
+
 
         # Estados de la FSM
         self.estado: EstadoSistema = EstadoSistema.INICIALIZANDO
