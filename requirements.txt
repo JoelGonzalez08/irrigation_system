@@ -1,0 +1,26 @@
+# Core Data & Validation
+pydantic>=2.7.0
+pydantic-settings>=2.2.0
+python-dotenv>=1.0.0
+
+# M2M & IoT Communication
+paho-mqtt>=2.0.0
+pyserial>=3.5
+
+# Data Persistence, Analysis & Scientific Computing
+pandas>=2.2.0
+numpy>=1.26.0
+matplotlib>=3.8.0
+
+# User Interfaces & Visualization
+PyQt6>=6.6.0
+pyqtgraph>=0.13.3
+
+# REST API & External Interfaces
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+requests>=2.31.0
+
+# Testing & Quality
+pytest>=8.0.0
+pytest-mock>=3.12.0
