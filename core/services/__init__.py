@@ -1,1 +1,4 @@
-"""Servicios de Dominio y Análisis Numérico con Pandas."""
+"""Exportación de servicios de dominio."""
+from .analysis_service import AnalisisHistorico
+
+__all__ = ["AnalisisHistorico"]
