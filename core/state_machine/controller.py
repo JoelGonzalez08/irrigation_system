@@ -1,0 +1,265 @@
+"""Controlador de Riego y Orquestador de la Máquina de Estados Finita (FSM).
+Implementa las transiciones completas del Diagrama de Estados UML.
+"""
+import logging
+from datetime import datetime, timezone
+from typing import Callable, Optional
+from uuid import UUID
+
+from core.models import Actuador, EventoRiego, SensorHumedadSuelo, SensorLuz, SensorTemperatura, ZonaCultivo
+from core.strategies import ContextoEvaluacion, DecisionRiego, EstrategiaRiego, EstrategiaUmbralFija
+from .states import (
+    EmergencyStopActiveError,
+    EstadoSistema,
+    IrrigationDomainError,
+    SubestadoAutomatico,
+    SubestadoManual,
+)
+
+logger = logging.getLogger("ControladorRiego")
+
+
+class ControladorRiego:
+    """Núcleo de control ciberfísico para la gestión del riego bajo cubierta."""
+
+    def __init__(
+        self,
+        zona_cultivo: ZonaCultivo,
+        estrategia_inicial: Optional[EstrategiaRiego] = None,
+        actuador: Optional[Actuador] = None,
+        on_estado_changed: Optional[Callable[[EstadoSistema, str], None]] = None,
+        on_evento_riego: Optional[Callable[[EventoRiego], None]] = None
+    ):
+        self.zona = zona_cultivo
+        self.actuador = actuador or Actuador()
+        self.estrategia_activa: EstrategiaRiego = estrategia_inicial or EstrategiaUmbralFija()
+        self.on_estado_changed = on_estado_changed
+        self.on_evento_riego = on_evento_riego
+
+        # Estados de la FSM
+        self.estado: EstadoSistema = EstadoSistema.INICIALIZANDO
+        self.subestado_auto: SubestadoAutomatico = SubestadoAutomatico.MONITOREANDO
+        self.subestado_manual: SubestadoManual = SubestadoManual.ESPERANDO_COMANDO
+
+        self.modo_manual: bool = False
+        self.estado_riego: bool = False  # True mientras la bomba esté efectivamente encendida
+        self.motivo_emergencia: str = ""
+
+        # Gestión de resiliencia
+        self.reintentos_telemetria: int = 0
+        self.max_reintentos_telemetria: int = 3
+        self.tasa_desecacion_actual: Optional[float] = None
+
+    def _cambiar_estado(self, nuevo_estado: EstadoSistema, detalle: str = ""):
+        """Efectúa una transición de estado y notifica a los observadores (HMI/Logs)."""
+        if self.estado != nuevo_estado:
+            logger.info(f"FSM Transición: {self.estado.name} -> {nuevo_estado.name} ({detalle})")
+            self.estado = nuevo_estado
+            if self.on_estado_changed:
+                try:
+                    self.on_estado_changed(nuevo_estado, detalle)
+                except Exception as e:
+                    logger.error(f"Error en callback on_estado_changed: {e}")
+
+    def iniciar_sistema(self) -> bool:
+        """Inicializa los subsistemas y conmuta al modo operativo correspondiente."""
+        logger.info("Inicializando Controlador de Riego...")
+        # Verificar actuador y zona
+        if not self.zona:
+            self._cambiar_estado(EstadoSistema.FALLO_ACTUADOR, "Zona no configurada")
+            return False
+
+        if self.modo_manual:
+            self._cambiar_estado(EstadoSistema.MODO_MANUAL, "Arranque en modo manual")
+            self.subestado_manual = SubestadoManual.ESPERANDO_COMANDO
+        else:
+            self._cambiar_estado(EstadoSistema.MODO_AUTOMATICO, "Arranque en modo automático")
+            self.subestado_auto = SubestadoAutomatico.MONITOREANDO
+
+        return True
+
+    def alternar_modo(self, modo_manual: bool):
+        """Conmuta entre Modo Automático y Modo Manual."""
+        if self.estado == EstadoSistema.PARADA_EMERGENCIA:
+            raise EmergencyStopActiveError("No se puede alternar el modo mientras el sistema esté en Parada de Emergencia.")
+
+        self.modo_manual = modo_manual
+        if modo_manual:
+            self._cambiar_estado(EstadoSistema.MODO_MANUAL, "Operador activó Modo Manual")
+            self.subestado_manual = SubestadoManual.ESPERANDO_COMANDO
+        else:
+            if self.estado_riego:
+                self.detener_riego_manual()
+            self._cambiar_estado(EstadoSistema.MODO_AUTOMATICO, "Operador activó Modo Automático")
+            self.subestado_auto = SubestadoAutomatico.MONITOREANDO
+
+    def establecer_estrategia(self, estrategia: EstrategiaRiego):
+        """Aplica el patrón Strategy cambiando dinámicamente el algoritmo de decisión."""
+        logger.info(f"Cambiando estrategia de riego a: {estrategia.tipo}")
+        self.estrategia_activa = estrategia
+
+    def recibir_telemetria(self, telemetria: dict) -> Optional[DecisionRiego]:
+        """Procesa un paquete de telemetría entrante desde la capa M2M."""
+        if self.estado == EstadoSistema.PARADA_EMERGENCIA:
+            logger.warning("Telemetría recibida pero rechazada: PARADA DE EMERGENCIA activa.")
+            return None
+
+        # Si estábamos en fallo de telemetría, restaurar el estado normal
+        if self.estado in (EstadoSistema.FALLO_TELEMETRIA, EstadoSistema.MODO_DEGRADADO):
+            self.reintentos_telemetria = 0
+            nuevo = EstadoSistema.MODO_MANUAL if self.modo_manual else EstadoSistema.MODO_AUTOMATICO
+            self._cambiar_estado(nuevo, "Señal M2M restablecida")
+
+        # Extraer variables ambientales
+        hum_suelo = float(telemetria.get("humedad_suelo", 50.0))
+        temp = float(telemetria.get("temperatura", 25.0))
+        luz = float(telemetria.get("luminosidad", 500.0))
+        hum_amb = float(telemetria.get("humedad_ambiente", 60.0))
+
+        # En modo manual no se evalúan algoritmos automáticos de riego
+        if self.modo_manual:
+            return None
+
+        # --- MODO AUTOMÁTICO ---
+        self.subestado_auto = SubestadoAutomatico.EVALUANDO_ESTRATEGIA
+
+        contexto = ContextoEvaluacion(
+            humedad_suelo=hum_suelo,
+            temperatura=temp,
+            luminosidad=luz,
+            humedad_ambiente=hum_amb,
+            hora_actual=datetime.now(timezone.utc),
+            tasa_desecacion_estimada=self.tasa_desecacion_actual
+        )
+
+        decision = self.estrategia_activa.evaluar(contexto)
+
+        if decision.requiere_riego:
+            # Distinguir subestado según estrategia
+            if "PREDICTIVA" in decision.estrategia:
+                self.subestado_auto = SubestadoAutomatico.RIEGO_PREDICTIVO
+            else:
+                self.subestado_auto = SubestadoAutomatico.RIEGO_CONVENCIONAL
+
+            # Ejecución del riego
+            self._ejecutar_ciclo_automatico(decision)
+        else:
+            self.subestado_auto = SubestadoAutomatico.MONITOREANDO
+
+        return decision
+
+    def _ejecutar_ciclo_automatico(self, decision: DecisionRiego):
+        """Ejecuta el accionamiento físico de la bomba en modo automático."""
+        self.subestado_auto = SubestadoAutomatico.EJECUTANDO_RIEGO
+        logger.info(f"Iniciando riego automático: {decision.duracion_segundos}s ({decision.motivo})")
+
+        exito = self.actuador.activar(decision.duracion_segundos)
+        if not exito:
+            logger.error("La bomba no respondió al comando de activación.")
+            self._cambiar_estado(EstadoSistema.FALLO_ACTUADOR, "Fallo al accionar bomba")
+            self.activar_parada_emergencia("Fallo electromecánico del actuador de riego.")
+            return
+
+        self.estado_riego = True
+
+        # Transición a registro del evento
+        self.subestado_auto = SubestadoAutomatico.REGISTRANDO_EVENTO
+        evento = EventoRiego(
+            zona_id=self.zona.zona_id,
+            duracion_segundos=decision.duracion_segundos,
+            volumen_ml=decision.volumen_ml,
+            origen=f"AUTO_{decision.estrategia}",
+            exitoso=True,
+            motivo=decision.motivo
+        )
+
+        if self.on_evento_riego:
+            try:
+                self.on_evento_riego(evento)
+            except Exception as e:
+                logger.error(f"Error al persistir evento de riego: {e}. Activando buffer de persistencia.")
+                self._cambiar_estado(EstadoSistema.FALLO_PERSISTENCIA, str(e))
+
+        # Retornar a monitoreo
+        self.estado_riego = False
+        self.subestado_auto = SubestadoAutomatico.MONITOREANDO
+
+    def ejecutar_ciclo_riego_manual(self, duracion_segundos: int) -> bool:
+        """Activa manualmente el actuador de riego."""
+        if self.estado == EstadoSistema.PARADA_EMERGENCIA:
+            raise EmergencyStopActiveError("No se puede regar manualmente con Parada de Emergencia activa.")
+
+        if not self.modo_manual:
+            raise IrrigationDomainError("Debe conmutar a Modo Manual antes de forzar el riego.")
+
+        self.subestado_manual = SubestadoManual.RIEGO_MANUAL_ACTIVO
+        exito = self.actuador.activar(duracion_segundos)
+        if not exito:
+            self.activar_parada_emergencia("Actuador no respondió en ciclo manual.")
+            return False
+
+        self.estado_riego = True
+
+        # Registrar evento manual
+        volumen_estimado = duracion_segundos * 25.0  # caudal nominal
+        evento = EventoRiego(
+            zona_id=self.zona.zona_id,
+            duracion_segundos=duracion_segundos,
+            volumen_ml=volumen_estimado,
+            origen="MANUAL",
+            exitoso=True,
+            motivo="Riego activado manualmente por el operador."
+        )
+
+        if self.on_evento_riego:
+            try:
+                self.on_evento_riego(evento)
+            except Exception as e:
+                logger.error(f"Fallo al registrar evento manual: {e}")
+
+        return True
+
+    def detener_riego_manual(self) -> bool:
+        """Detiene de inmediato el riego manual."""
+        exito = self.actuador.desactivar()
+        self.estado_riego = False
+        if self.modo_manual:
+            self.subestado_manual = SubestadoManual.ESPERANDO_COMANDO
+        return exito
+
+    def activar_parada_emergencia(self, motivo: str):
+        """Detiene todo accionamiento de emergencia y bloquea el sistema."""
+        logger.critical(f"¡PARADA DE EMERGENCIA ACTIVADA! Motivo: {motivo}")
+        self.motivo_emergencia = motivo
+        self.actuador.desactivar()
+        self.estado_riego = False
+        self._cambiar_estado(EstadoSistema.PARADA_EMERGENCIA, motivo)
+
+    def resetear_parada_emergencia(self):
+        """Permite al operador restablecer la operación tras subsanar la contingencia."""
+        logger.info("Reseteando Parada de Emergencia por intervención del operador...")
+        self.motivo_emergencia = ""
+        self.iniciar_sistema()
+
+    def registrar_fallo_telemetria(self):
+        """Registra la falta de mensajes M2M y conmuta a Modo Degradado si se superan los reintentos."""
+        self.reintentos_telemetria += 1
+        logger.warning(f"Fallo de telemetría detectado ({self.reintentos_telemetria}/{self.max_reintentos_telemetria}).")
+
+        if self.reintentos_telemetria >= self.max_reintentos_telemetria:
+            self._cambiar_estado(EstadoSistema.MODO_DEGRADADO, "Reintentos de telemetría agotados. Modo degradado activo.")
+        else:
+            self._cambiar_estado(EstadoSistema.FALLO_TELEMETRIA, f"Pérdida de señal {self.reintentos_telemetria}")
+
+    def obtener_estado_completo(self) -> dict:
+        """Retorna un resumen estructurado del estado actual del sistema para la HMI/API."""
+        return {
+            "estado_general": self.estado.name,
+            "modo_manual": self.modo_manual,
+            "estado_riego": self.estado_riego,
+            "subestado_auto": self.subestado_auto.name if not self.modo_manual else None,
+            "subestado_manual": self.subestado_manual.name if self.modo_manual else None,
+            "estrategia_activa": self.estrategia_activa.tipo,
+            "motivo_emergencia": self.motivo_emergencia,
+            "bomba_activa": self.actuador.estado_actual
+        }
