@@ -2,7 +2,7 @@
 Conforme a las especificaciones de la Tabla 5 y Sección 8.1 del informe de ingeniería.
 """
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Optional, Tuple
 from uuid import UUID, uuid4
 
@@ -17,16 +17,17 @@ class LecturaSensor:
     id: UUID = field(default_factory=uuid4)
     fecha_hora: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
-    def es_valida(self, tolerancia_tiempo_segundos: float = 300.0) -> Tuple[bool, str]:
-        """Comprueba esquema, rango físico de la variable y coherencia temporal (Tabla 5).
+    def es_valida(self, validar_tiempo_real: bool = False, tolerancia_tiempo_segundos: float = 300.0) -> Tuple[bool, str]:
+        """Comprueba esquema, rango físico de la variable y opcionalmente desfase en tiempo real (Tabla 5).
         
         Retorna (True, "") si es válida, o (False, "motivo") si debe descartarse.
         """
-        # 1. Validación de marca de tiempo (no puede ser del futuro lejano ni demasiado antigua)
-        ahora = datetime.now(timezone.utc)
-        delta = abs((ahora - self.fecha_hora).total_seconds())
-        if delta > tolerancia_tiempo_segundos:
-            return False, f"Marca temporal desfasada ({delta:.1f}s de diferencia con el servidor)."
+        # 1. Validación opcional de marca de tiempo en ingestión en vivo
+        if validar_tiempo_real:
+            ahora = datetime.now(timezone.utc)
+            delta = abs((ahora - self.fecha_hora).total_seconds())
+            if delta > tolerancia_tiempo_segundos:
+                return False, f"Marca temporal desfasada ({delta:.1f}s de diferencia con el servidor)."
 
         # 2. Validación de rangos físicos de operación (Tabla 5)
         tipo = self.tipo_variable.lower()
@@ -44,7 +45,7 @@ class LecturaSensor:
                 return False, f"Humedad relativa del aire ({self.valor}%) fuera de rango válido [0, 100]."
 
         elif "luminosidad" in tipo or "luz" in tipo:
-            # Rango relativo normalizado [0, 1] o lux no negativo
+            # Rango relativo normalizado [0, 1] o lecturas analógicas crudas [0, 4095]
             if not (0.0 <= self.valor <= 4095.0):
                 return False, f"Luminosidad ({self.valor}) no puede ser negativa ni superar rango ADC."
 

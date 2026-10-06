@@ -45,7 +45,7 @@ def test_lectura_sensor_validacion_determinista():
     assert valida is False
     assert "fuera de rango válido" in motivo
 
-    # 4. Marca de tiempo desfasada (> 300s en el pasado)
+    # 4. Marca de tiempo desfasada (> 300s en el pasado con validación en tiempo real activa)
     tiempo_antiguo = datetime.now(timezone.utc) - timedelta(seconds=600)
     lectura_desfasada = LecturaSensor(
         sensor_id="SOIL-01",
@@ -54,7 +54,7 @@ def test_lectura_sensor_validacion_determinista():
         unidad_medida="%",
         fecha_hora=tiempo_antiguo
     )
-    valida, motivo = lectura_desfasada.es_valida()
+    valida, motivo = lectura_desfasada.es_valida(validar_tiempo_real=True)
     assert valida is False
     assert "Marca temporal desfasada" in motivo
 
