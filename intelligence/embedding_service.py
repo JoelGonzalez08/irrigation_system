@@ -11,6 +11,9 @@ import numpy as np
 
 logger = logging.getLogger("EmbeddingService")
 
+# Tabla de normalización de tildes para robustez semántica en español
+TRANSLATE_TILDES = str.maketrans("áéíóúÁÉÍÓÚüÜñÑ", "aeiouAEIOUuUnN")
+
 
 class EmbeddingService:
     """Genera vectores densos y calcula similitud coseno por fuerza bruta."""
@@ -22,19 +25,19 @@ class EmbeddingService:
     def vectorizar_texto(self, texto: str) -> List[float]:
         """Genera una representación vectorial densa no negativa normalizada (Norma L2 = 1.0).
         
-        Captura palabras clave, bigramas contiguos y subpalabras (n-gramas de caracteres)
-        con ponderación de frecuencia no negativa, garantizando que textos relevantes
-        alcancen la similitud requerida sin dilución estocástica.
+        Normaliza tildes en español y extrae unigramas, bigramas contiguos y trigramas de raíz morfológica.
         """
         if not texto:
             return [0.0] * self.dimension
 
         vector = np.zeros(self.dimension, dtype=np.float32)
-        palabras_crudas = texto.lower().split()
+        # Normalizar tildes para que 'crítica' y 'critica' coincidan exactamente
+        texto_norm = texto.translate(TRANSLATE_TILDES).lower()
+        palabras_crudas = texto_norm.split()
         palabras = []
 
         for p in palabras_crudas:
-            limpia = "".join(c for c in p if c.isalnum() or c in "áéíóúñü")
+            limpia = "".join(c for c in p if c.isalnum())
             if len(limpia) >= 2:
                 palabras.append(limpia)
 
@@ -42,23 +45,23 @@ class EmbeddingService:
             return [0.0] * self.dimension
 
         for i, w in enumerate(palabras):
-            # 1. Unigramas con peso logarítmico de longitud
+            # 1. Unigramas con peso logarítmico
             h1 = int(hashlib.md5(w.encode("utf-8")).hexdigest(), 16) % self.dimension
             vector[h1] += float(1.0 + math.log(len(w)))
 
-            # 2. Bigramas de palabras contiguas (contexto semántico inmediato)
+            # 2. Bigramas de palabras contiguas
             if i + 1 < len(palabras):
                 w_siguiente = palabras[i + 1]
                 bigrama = f"{w}_{w_siguiente}"
                 h2 = int(hashlib.md5(bigrama.encode("utf-8")).hexdigest(), 16) % self.dimension
                 vector[h2] += 2.0
 
-            # 3. Trigramas de caracteres (raíces morfológicas: tomat, agronom, rieg, etc.)
+            # 3. Trigramas de caracteres (raíces: tomat, agronom, rieg, critic)
             if len(w) >= 4:
                 for j in range(len(w) - 2):
                     trigrama = w[j:j + 3]
                     h3 = int(hashlib.md5(trigrama.encode("utf-8")).hexdigest(), 16) % self.dimension
-                    vector[h3] += 0.35
+                    vector[h3] += 0.4
 
         # Normalización a norma L2 unitaria
         norma = float(np.linalg.norm(vector))
