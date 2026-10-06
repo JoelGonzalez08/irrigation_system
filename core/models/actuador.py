@@ -15,11 +15,13 @@ class Actuador:
         tipo: str = "Bomba_Agua",
         limite_seguridad_segundos: int = 60,
         comando_callback: Optional[Callable[[str, int], bool]] = None,
-        actuador_id: Optional[str] = None
+        actuador_id: Optional[str] = None,
+        pin_hardware: Optional[int] = None
     ):
         self.id: UUID = uuid4()
         self.actuador_id: str = actuador_id or f"{tipo}-{str(self.id)[:8]}"
         self.tipo: str = tipo
+        self.pin_hardware: Optional[int] = pin_hardware
         self.estado_actual: bool = False
         self.limite_seguridad_segundos: int = limite_seguridad_segundos
         self.comando_callback = comando_callback

@@ -1,7 +1,14 @@
 """Panel HMI en PySide6 y PyQtGraph para supervisión y control del cultivo en tiempo real.
 Licenciamiento comercialmente compatible LGPLv3 (The Qt Company).
 """
+import os
 import sys
+
+# Garantizar que el directorio raíz del proyecto esté en el PYTHONPATH
+_raiz_proyecto = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+if _raiz_proyecto not in sys.path:
+    sys.path.insert(0, _raiz_proyecto)
+
 from collections import deque
 from datetime import datetime
 from typing import Optional
@@ -17,12 +24,17 @@ from core.strategies import (
     EstrategiaUmbralFija,
 )
 from infrastructure.persistence import RepositorioOperativo
-from .workers import TelemetriaSignalBridge
+
+try:
+    from .workers import TelemetriaSignalBridge
+except ImportError:
+    from presentation.hmi.workers import TelemetriaSignalBridge
 
 # Configuración visual de PyQtGraph (Dark Mode)
 pg.setConfigOption("background", "#1e1e2e")
 pg.setConfigOption("foreground", "#cdd6f4")
 pg.setConfigOption("antialias", True)
+
 
 
 class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
