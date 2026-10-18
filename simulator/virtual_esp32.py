@@ -23,7 +23,7 @@ class VirtualESP32:
     def __init__(
         self,
         nodo_id: str = "ESP32-VIRTUAL-01",
-        zona_id: str = "ZONA-CULTIVO-01",
+        zona_id: str = "ZONA-01",
         intervalo_muestreo_segundos: float = 3.0,
         tasa_desecacion_base: float = 0.08,   # % de humedad perdido por tick sin riego
         tasa_hidratacion_riego: float = 2.5,  # % de humedad ganado por tick con bomba

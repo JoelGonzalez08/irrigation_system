@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
@@ -180,3 +181,147 @@ def test_pyside6_hmi_inicializacion_y_widgets():
 
     # Cerrar ventana
     ventana.close()
+
+
+@pytest.fixture
+def hmi_window(monkeypatch):
+    """Construye una ventana HMI aislada para las pruebas de interacción."""
+    from PySide6 import QtCore, QtWidgets
+    from presentation.hmi import app as hmi_app
+
+    monkeypatch.setattr(hmi_app, "APP_NAME_HMI", "HMI-Dashboard-Test")
+
+    app = QtWidgets.QApplication.instance()
+    if not app:
+        app = QtWidgets.QApplication(sys.argv)
+    QtCore.QSettings(hmi_app.ORG_NAME, hmi_app.APP_NAME_HMI).clear()
+
+    zona = ZonaCultivo(
+        zona_id="ZONA-HMI-TEST",
+        nombre_zona="Zona HMI de prueba",
+        especie="Lechuga",
+        humedad_critica_hc=40.0,
+        banda_optima_hmin=60.0,
+        banda_optima_hmax=75.0,
+        duracion_min_tmin=5,
+        duracion_max_tmax=30,
+        intervalo_min_delta_minutos=15.0,
+        caudal_bomba_q_ml_s=25.0,
+    )
+    controlador = ControladorRiego(zona_cultivo=zona)
+    controlador.iniciar_sistema()
+    bridge = hmi_app.TelemetriaSignalBridge(controlador)
+    ventana = hmi_app.IrrigationHMIMainWindow(
+        controlador=controlador, bridge_senales=bridge
+    )
+    ventana._set_bitacora_visible(True)
+    yield ventana, controlador, bridge
+    ventana.close()
+
+
+def test_hmi_controles_sincronizados_con_el_controlador(hmi_window):
+    ventana, controlador, _ = hmi_window
+
+    ventana._on_toggle_modo_clicked()
+    assert controlador.modo_manual is True
+    assert "MODO MANUAL" in ventana.lbl_modo_badge.text()
+    assert ventana.btn_regar_manual.isEnabled() is True
+    assert ventana.btn_reset_emergencia.isEnabled() is False
+    assert ventana.btn_toggle_modo.text() == "Cambiar a Modo Automático"
+
+    ventana._on_toggle_modo_clicked()
+    assert controlador.modo_manual is False
+    assert "MODO AUTOMÁTICO" in ventana.lbl_modo_badge.text()
+    assert ventana.btn_regar_manual.isEnabled() is False
+
+
+def test_hmi_alerta_emergencia_y_reset_visual(hmi_window):
+    ventana, controlador, _ = hmi_window
+
+    controlador.activar_parada_emergencia("Prueba de emergencia HMI")
+    ventana._sincronizar_controles()
+    ventana._actualizar_banner()
+
+    assert "PARADA DE EMERGENCIA" in ventana.lbl_modo_badge.text()
+    assert ventana.btn_reset_emergencia.isEnabled() is True
+    assert ventana.btn_emergencia.isEnabled() is False
+    assert "emergencia" in ventana._banner_clave
+    assert "Prueba de emergencia HMI" in ventana.banner.lbl_texto.text()
+
+
+def test_hmi_detecta_telemetria_obsoleta(hmi_window):
+    ventana, _, _ = hmi_window
+
+    ventana._ultima_telemetria_mono = time.monotonic() - 30
+    ventana._tick_ui()
+
+    assert ventana.lbl_conexion.text() == "SIN CONEXIÓN"
+    assert ventana._banner_clave == "telemetria_sin_conexion"
+    assert "No se reciben datos de campo" in ventana.banner.lbl_texto.text()
+
+
+def test_hmi_series_grafica_y_ventana_temporal(hmi_window):
+    ventana, _, bridge = hmi_window
+
+    ahora = time.time()
+    bridge.emitir_telemetria(
+        {
+            "timestamp": ahora,
+            "humedad_suelo": 52.5,
+            "temperatura": 27.2,
+            "humedad_ambiente": 64.0,
+            "bomba_activa": False,
+        }
+    )
+    ventana._refrescar_grafica(force=True)
+
+    assert len(ventana._puntos_visibles) >= 1
+    assert ventana._serie_actual == "humedad_suelo"
+
+    ventana.combo_series.setCurrentIndex(1)
+    assert ventana._serie_actual == "temperatura"
+
+    ventana.combo_ventana.setCurrentIndex(2)
+    assert ventana._ventana_segundos == 900
+
+
+def test_hmi_kpis_con_repositorio(hmi_window, tmp_path):
+    ventana, controlador, _ = hmi_window
+    repo = RepositorioOperativo(str(tmp_path / "hmi_kpi.db"))
+    repo.guardar_o_actualizar_zona(controlador.zona)
+    repo.guardar_evento(
+        EventoRiego(
+            zona_id=controlador.zona.zona_id,
+            duracion_segundos=10,
+            volumen_ml=250.0,
+            origen="AUTO_PREDICTIVO",
+            motivo="Prueba KPI",
+        )
+    )
+
+    ventana.repositorio = repo
+    ventana._actualizar_kpis()
+
+    assert ventana.kpi_riegos.lbl_valor.text() == "1"
+    assert "250" in ventana.kpi_volumen.lbl_valor.text()
+    assert "min" in ventana.kpi_ultimo.lbl_valor.text()
+
+
+def test_hmi_bitacora_filtros_y_colapso(hmi_window):
+    ventana, _, _ = hmi_window
+
+    ventana._log_mensaje("Evento de riego de prueba", "RIEGO", "ok")
+    ventana.combo_filtro_log.setCurrentText("Riego")
+    texto_riego = ventana.txt_log.toPlainText()
+    assert "Evento de riego de prueba" in texto_riego
+    assert "Panel HMI inicializado" not in texto_riego
+
+    ventana.combo_filtro_log.setCurrentText("Todos")
+    assert "Panel HMI inicializado" in ventana.txt_log.toPlainText()
+
+    ventana._set_bitacora_visible(False)
+    assert ventana.txt_log.isHidden() is True
+    assert ventana.grupo_log.maximumHeight() == 72
+
+    ventana._set_bitacora_visible(True)
+    assert ventana.txt_log.isHidden() is False

@@ -3,7 +3,7 @@ Implementa las transiciones completas del Diagrama de Estados UML y las validaci
 """
 import logging
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from uuid import UUID
 
 from core.models import Actuador, EventoRiego, SensorHumedadSuelo, SensorLuz, SensorTemperatura, ZonaCultivo
