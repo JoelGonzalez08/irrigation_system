@@ -31,7 +31,9 @@ class ControladorRiego:
         on_evento_riego: Optional[Callable[[EventoRiego], None]] = None,
         zona: Optional[ZonaCultivo] = None,
         estrategia: Optional[EstrategiaRiego] = None,
-        repositorio: Optional[Any] = None
+        repositorio: Optional[Any] = None,
+        filtro_edafolico: Optional[Any] = None,
+        habilitar_filtro: bool = False
     ):
         self.zona = zona_cultivo or zona
         if not self.zona:
@@ -47,6 +49,11 @@ class ControladorRiego:
         self.on_estado_changed = on_estado_changed
         self.on_evento_riego = on_evento_riego
         self.repositorio = repositorio
+        self.habilitar_filtro = habilitar_filtro or (filtro_edafolico is not None)
+        self.filtro_edafolico = filtro_edafolico
+        self.ultimo_temp: float = 25.0
+        self.ultimo_hum_suelo_raw: Optional[float] = None
+        self.ultimo_hum_suelo_filtrada: Optional[float] = None
 
 
         # Estados de la FSM
@@ -122,8 +129,28 @@ class ControladorRiego:
             nuevo = EstadoSistema.MODO_MANUAL if self.modo_manual else EstadoSistema.MODO_AUTOMATICO
             self._cambiar_estado(nuevo, "Señal M2M restablecida")
 
-        hum_suelo = float(telemetria.get("humedad_suelo", 50.0))
-        temp = float(telemetria.get("temperatura", 25.0))
+        if "temperatura" in telemetria:
+            self.ultimo_temp = float(telemetria["temperatura"])
+
+        hum_suelo_in = float(telemetria.get("humedad_suelo", 50.0))
+        self.ultimo_hum_suelo_raw = hum_suelo_in
+
+        # Filtrado digital si está habilitado y la lectura no viene previamente filtrada
+        if self.habilitar_filtro and self.filtro_edafolico and "humedad_suelo_raw" not in telemetria and "humedad_suelo" in telemetria:
+            hum_suelo, fue_outlier = self.filtro_edafolico.filtrar_lectura(
+                humedad_raw=hum_suelo_in,
+                temperatura_c=self.ultimo_temp,
+                bomba_activa=self.estado_riego
+            )
+            self.ultimo_hum_suelo_filtrada = hum_suelo
+            telemetria["humedad_suelo_raw"] = hum_suelo_in
+            telemetria["humedad_suelo_filtrada"] = hum_suelo
+            telemetria["fue_outlier"] = fue_outlier
+        else:
+            hum_suelo = hum_suelo_in
+            self.ultimo_hum_suelo_filtrada = float(telemetria.get("humedad_suelo_filtrada", hum_suelo))
+
+        temp = float(telemetria.get("temperatura", self.ultimo_temp))
         luz = float(telemetria.get("luminosidad", 0.5))
         hum_amb = float(telemetria.get("humedad_ambiente", 60.0))
 

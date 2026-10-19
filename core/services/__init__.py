@@ -6,6 +6,12 @@ from .experimental_validator import (
     PasoSimulacion,
     ValidadorCuasiexperimental,
 )
+from .signal_filter import (
+    CompensadorTermico,
+    DetectorAnomaliasHampel,
+    FiltroEdafolico,
+    FiltroKalman1D,
+)
 
 __all__ = [
     "AnalisisHistorico",
@@ -13,4 +19,9 @@ __all__ = [
     "InformeCuasiexperimental",
     "MetricasCondicion",
     "PasoSimulacion",
+    "FiltroEdafolico",
+    "FiltroKalman1D",
+    "CompensadorTermico",
+    "DetectorAnomaliasHampel",
 ]
+
