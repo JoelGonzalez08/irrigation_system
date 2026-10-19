@@ -6,6 +6,7 @@ from .experimental_validator import (
     PasoSimulacion,
     ValidadorCuasiexperimental,
 )
+from .mlops_worker import MLOpsWorker
 from .signal_filter import (
     CompensadorTermico,
     DetectorAnomaliasHampel,
@@ -23,5 +24,7 @@ __all__ = [
     "FiltroKalman1D",
     "CompensadorTermico",
     "DetectorAnomaliasHampel",
+    "MLOpsWorker",
 ]
+
 
