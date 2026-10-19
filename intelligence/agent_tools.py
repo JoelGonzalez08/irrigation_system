@@ -50,10 +50,11 @@ class ArnesHerramientasAgente:
     # --- HERRAMIENTA 1: buscar_conocimiento (Tabla 8) ---
     def buscar_conocimiento(self, query: str) -> List[Dict[str, Any]]:
         """Recupera fragmentos de la base de conocimiento agronómico (FAO-56 y guías)."""
-        resultados = self.rag.buscar_conocimiento(query, top_k=4, umbral_similitud=0.35)
+        resultados = self.rag.buscar_conocimiento(query, top_k=4, umbral_similitud=0.20)
         for r in resultados:
             self.fragmentos_recuperados_en_sesion[r["fragmento_id"]] = r["contenido"]
         return resultados
+
 
     # --- HERRAMIENTA 2: consultar_tendencia (Tabla 8) ---
     def consultar_tendencia(self, zona_id: str) -> Dict[str, Any]:
