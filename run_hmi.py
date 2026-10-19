@@ -31,11 +31,12 @@ def main():
 
     # 2. Zona de cultivo y actuador de bombeo
     zona = ZonaCultivo(
-        nombre_zona="Invernadero Experimental (Lechuga Bajo Cubierta)",
-        especie="Lactuca sativa L.",
-        humedad_critica_hc=40.0,
+        nombre_zona="Zona 1: Invernadero Ají Picante (Capsicum spp.)",
+        especie="Capsicum spp.",
+        humedad_critica_hc=42.0,
         banda_optima_hmin=60.0,
         banda_optima_hmax=75.0,
+
         duracion_min_tmin=5,
         duracion_max_tmax=30,
         intervalo_min_delta_minutos=0.5,
