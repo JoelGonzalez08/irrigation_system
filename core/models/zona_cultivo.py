@@ -25,14 +25,18 @@ class ZonaCultivo:
         coeficiente_kc: float = 1.0,
         etapa_fenologica: str = "Vegetativa",
         area_m2: float = 1.0,
-        zona_id: Optional[str] = None
+        zona_id: Optional[str] = None,
+        profundidad_radicular_zr_m: float = 0.25,
+        eficiencia_riego_eta: float = 0.90,
+        volumen_sustrato_litros: Optional[float] = None,
+        humedad_objetivo_theta: Optional[float] = None
     ):
         self.id: UUID = uuid4()
         self.zona_id: str = zona_id or f"ZONA-{str(self.id)[:8]}"
         self.nombre_zona: str = nombre_zona
         self.especie: str = especie
 
-        # Parámetros configurables de la Tabla 6
+        # Parámetros configurables de la Tabla 6 y física de sustratos
         self.hc: float = humedad_critica_hc
         self.h_min: float = banda_optima_hmin
         self.h_max: float = banda_optima_hmax
@@ -43,6 +47,14 @@ class ZonaCultivo:
         self.kc: float = coeficiente_kc
         self.etapa_fenologica: str = etapa_fenologica
         self.area_m2: float = area_m2
+        self.zr_m: float = profundidad_radicular_zr_m
+        self.eta: float = eficiencia_riego_eta
+        self.volumen_sustrato_l: Optional[float] = volumen_sustrato_litros
+        self.theta_target: float = (
+            humedad_objetivo_theta
+            if humedad_objetivo_theta is not None
+            else (self.h_min + self.h_max) / 2.0
+        )
 
         self.sensores: Dict[str, Sensor] = {}
         self.actuadores: Dict[str, Actuador] = {}
@@ -86,6 +98,44 @@ class ZonaCultivo:
     def calcular_volumen(self, tiempo_segundos: float) -> float:
         """Ecuación (2): V = Q * t (Volumen en ml a partir del caudal Q y duración t)."""
         return self.q_ml_s * tiempo_segundos
+
+    def calcular_dosis_optima(
+        self,
+        humedad_actual: float,
+        humedad_objetivo: Optional[float] = None
+    ) -> Tuple[int, float]:
+        """Calcula la duración óptima de pulso (s) y volumen bruto (mL) para restituir el déficit hídrico.
+        
+        Aplica el balance hídrico volumétrico formal de FAO-56 y física de sustratos:
+        1. V_sustrato (L) = A * Zr * 1000 (o volumen_sustrato_l explícito).
+        2. Déficit volumétrico Delta_theta (%) = max(0.0, theta_target - theta_actual).
+        3. Volumen neto (mL) = V_sustrato (L) * (Delta_theta / 100.0) * 1000.
+        4. Volumen bruto (mL) = V_neto / eta_eficiencia.
+        5. Duración teórica (s) = V_bruto / Q.
+        6. Acotamiento determinista al rango de pulso seguro [t_min, t_max].
+        
+        Returns:
+            Tuple[int, float]: (duracion_segundos, volumen_ml_entregado)
+        """
+        target = humedad_objetivo if humedad_objetivo is not None else self.theta_target
+        deficit_pct = max(0.0, target - humedad_actual)
+        if deficit_pct <= 0.0:
+            return 0, 0.0
+
+        # Volumen de sustrato en litros
+        vol_sustrato_l = (
+            self.volumen_sustrato_l
+            if self.volumen_sustrato_l is not None
+            else (self.area_m2 * self.zr_m * 1000.0)
+        )
+
+        vol_neto_ml = vol_sustrato_l * (deficit_pct / 100.0) * 1000.0
+        vol_bruto_ml = vol_neto_ml / max(0.1, self.eta)
+        t_teorico = vol_bruto_ml / max(0.1, self.q_ml_s)
+
+        duracion_acotada = max(self.t_min, min(self.t_max, int(round(t_teorico))))
+        volumen_real_ml = round(duracion_acotada * self.q_ml_s, 2)
+        return duracion_acotada, volumen_real_ml
 
     def calcular_tiempo_hasta_umbral(self, humedad_actual: float, tasa_secado_r_hora: float) -> Optional[float]:
         """Ecuación (3): tumbral = ((Ha - Hc) / r) * 60 minutos.

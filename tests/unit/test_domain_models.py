@@ -135,3 +135,47 @@ def test_ecuaciones_2_3_y_guardrails_zona_cultivo():
     doce_min_despues = ahora + timedelta(minutes=12)
     puede_regar_ok, _ = zona.validar_propuesta_riego(15, doce_min_despues)
     assert puede_regar_ok is True
+
+
+def test_dosificacion_optima_deficit_hidrico_fao56():
+    """Verifica el cálculo formal de dosificación volumétrica por déficit hídrico (Fase B)."""
+    # Maceta de albahaca de 5 Litros con bomba dosificadora de 15 mL/s
+    zona_maceta = ZonaCultivo(
+        nombre_zona="Maceta Albahaca Indicadora",
+        especie="Ocimum basilicum",
+        humedad_critica_hc=45.0,
+        banda_optima_hmin=60.0,
+        banda_optima_hmax=70.0,
+        duracion_min_tmin=5,
+        duracion_max_tmax=30,
+        caudal_bomba_q_ml_s=15.0,
+        volumen_sustrato_litros=5.0,
+        eficiencia_riego_eta=0.90,
+        humedad_objetivo_theta=65.0
+    )
+
+    # 1. Si la humedad actual está en el objetivo o por encima, no hay déficit (dosis = 0)
+    duracion, vol = zona_maceta.calcular_dosis_optima(humedad_actual=68.0)
+    assert duracion == 0
+    assert vol == 0.0
+
+    # 2. Déficit moderado: humedad en 58% (Delta theta = 7%)
+    # V_neto = 5.0 L * 0.07 * 1000 = 350 mL
+    # V_bruto = 350 / 0.90 = 388.89 mL
+    # t_teorico = 388.89 / 15.0 = 25.92 s -> round = 26 s (dentro de [5, 30])
+    duracion, vol = zona_maceta.calcular_dosis_optima(humedad_actual=58.0)
+    assert duracion == 26
+    assert vol == 26 * 15.0
+
+    # 3. Déficit severo: humedad en 35% -> tiempo calculado excede t_max (30s)
+    # Debe ser acotado deterministamente por t_max
+    duracion_max, vol_max = zona_maceta.calcular_dosis_optima(humedad_actual=35.0)
+    assert duracion_max == 30
+    assert vol_max == 30 * 15.0
+
+    # 4. Déficit muy leve: humedad en 64% (Delta theta = 1%)
+    # V_neto = 50 mL -> V_bruto = 55.5 mL -> t = 3.7 s -> acotado inferiormente por t_min (5s)
+    duracion_min, vol_min = zona_maceta.calcular_dosis_optima(humedad_actual=64.0)
+    assert duracion_min == 5
+    assert vol_min == 5 * 15.0
+

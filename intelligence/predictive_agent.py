@@ -151,14 +151,15 @@ class AgentePredictivoRAG:
             )
 
         if necesita_riego and ids_recuperados:
-            # Calcular duración óptima dentro de [t_min, t_max]
-            duracion_optima = min(zona.t_max, max(zona.t_min, int(zona.t_min + (zona.t_max - zona.t_min) * 0.5)))
+            # Calcular duración óptima volumétrica basada en déficit hídrico real (Fase B)
+            duracion_optima, vol_ml = zona.calcular_dosis_optima(contexto.humedad_suelo)
             # Salida terminal 1 (Herramienta 5)
             return self.arnes.proponer_riego(
                 zona=zona,
                 duracion_segundos=duracion_optima,
                 justificacion=justificacion,
-                fragmentos_citados=ids_recuperados[:2]  # Citar fragmentos recuperados legítimos
+                fragmentos_citados=ids_recuperados[:2],  # Citar fragmentos recuperados legítimos
+                humedad_actual=contexto.humedad_suelo
             )
 
         # Si no hay certeza o el suelo está en rango óptimo sin riesgo
