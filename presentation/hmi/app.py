@@ -16,14 +16,23 @@ from typing import Optional
 from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
+from config import settings
 from core.models import ZonaCultivo
+from core.services import AnalisisHistorico
 from core.state_machine import ControladorRiego, EstadoSistema
 from core.strategies import (
     EstrategiaPredictiva,
     EstrategiaProgramadaHorario,
     EstrategiaUmbralFija,
 )
-from infrastructure.persistence import RepositorioOperativo
+from infrastructure.persistence import RepositorioConocimiento, RepositorioOperativo
+from intelligence import (
+    AgentePredictivoRAG,
+    ArnesHerramientasAgente,
+    ModeloTasaSecado,
+    OpenMeteoClient,
+    RAGEngine,
+)
 
 try:
     from .workers import TelemetriaSignalBridge
@@ -35,6 +44,39 @@ pg.setConfigOption("background", "#1e1e2e")
 pg.setConfigOption("foreground", "#cdd6f4")
 pg.setConfigOption("antialias", True)
 
+
+def construir_estrategia_predictiva_integrada(
+    repositorio: Optional[RepositorioOperativo] = None
+) -> EstrategiaPredictiva:
+    """Construye una EstrategiaPredictiva conectada al AgentePredictivoRAG si existe repositorio."""
+    if repositorio is None:
+        return EstrategiaPredictiva()
+
+    try:
+        repo_con = RepositorioConocimiento(
+            db_path=settings.DB_CONOCIMIENTO_PATH,
+            enable_wal=settings.SQLITE_ENABLE_WAL
+        )
+        rag = RAGEngine(repo_con)
+        rag.cargar_corpus_predeterminado()
+
+        analisis = AnalisisHistorico(repositorio)
+        modelo_secado = ModeloTasaSecado()
+        weather = OpenMeteoClient()
+
+        arnes = ArnesHerramientasAgente(
+            rag_engine=rag,
+            analisis_historico=analisis,
+            modelo_tasa_secado=modelo_secado,
+            weather_client=weather
+        )
+        agente = AgentePredictivoRAG(
+            arnes_herramientas=arnes,
+            repositorio_operativo=repositorio
+        )
+        return EstrategiaPredictiva(agente_predictivo=agente)
+    except Exception:
+        return EstrategiaPredictiva()
 
 
 class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
@@ -379,7 +421,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         elif nombre == "PROGRAMADA_HORARIO":
             est = EstrategiaProgramadaHorario()
         else:
-            est = EstrategiaPredictiva()
+            est = construir_estrategia_predictiva_integrada(self.repositorio or self.controlador.repositorio)
 
         self.controlador.establecer_estrategia(est)
         self._log_mensaje(f"[Strategy Pattern] Estrategia activa cambiada a: {nombre}")
@@ -430,10 +472,7 @@ def lanzar_panel_hmi(
 
 
 if __name__ == "__main__":
-    from config import settings
-    from core.models import Actuador, ZonaCultivo
-    from core.strategies import EstrategiaPredictiva
-    from infrastructure.persistence import RepositorioOperativo
+    from core.models import Actuador
     from simulator.virtual_esp32 import VirtualESP32
 
     # 1. Asegurar bases de datos SQLite en modo WAL
@@ -456,17 +495,16 @@ if __name__ == "__main__":
     zona_demo.agregar_actuador(bomba_demo)
     repo.guardar_o_actualizar_zona(zona_demo)
 
-
-    # 3. Inicializar controlador FSM y bridge de señales Qt
+    # 3. Inicializar controlador FSM con EstrategiaPredictiva + AgentePredictivoRAG
+    estrategia_demo = construir_estrategia_predictiva_integrada(repo)
     controlador_demo = ControladorRiego(
         zona_cultivo=zona_demo,
         actuador=bomba_demo,
-        estrategia_inicial=EstrategiaPredictiva(),
+        estrategia_inicial=estrategia_demo,
         repositorio=repo
     )
     controlador_demo.iniciar_sistema()
     bridge_demo = TelemetriaSignalBridge(controlador_demo)
-
 
     # 4. Iniciar simulación de hardware en segundo plano para alimentar la interfaz en vivo
     simulador = VirtualESP32(
@@ -486,4 +524,3 @@ if __name__ == "__main__":
     codigo = lanzar_panel_hmi(controlador_demo, bridge_senales=bridge_demo, repositorio=repo)
     simulador.stop()
     sys.exit(codigo)
-

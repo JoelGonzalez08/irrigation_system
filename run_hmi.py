@@ -10,9 +10,12 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 from config import settings
 from core.models import Actuador, ZonaCultivo
 from core.state_machine import ControladorRiego
-from core.strategies import EstrategiaPredictiva
 from infrastructure.persistence import RepositorioOperativo
-from presentation.hmi.app import IrrigationHMIMainWindow, lanzar_panel_hmi
+from presentation.hmi.app import (
+    IrrigationHMIMainWindow,
+    construir_estrategia_predictiva_integrada,
+    lanzar_panel_hmi,
+)
 from presentation.hmi.workers import TelemetriaSignalBridge
 from simulator.virtual_esp32 import VirtualESP32
 
@@ -46,16 +49,16 @@ def main():
     zona.agregar_actuador(bomba)
     repo.guardar_o_actualizar_zona(zona)
 
-    # 3. Controlador FSM y Bridge de Señales Qt
+    # 3. Controlador FSM con EstrategiaPredictiva + AgentePredictivoRAG y Bridge de Señales Qt
+    estrategia_rag = construir_estrategia_predictiva_integrada(repo)
     controlador = ControladorRiego(
         zona_cultivo=zona,
         actuador=bomba,
-        estrategia_inicial=EstrategiaPredictiva(),
+        estrategia_inicial=estrategia_rag,
         repositorio=repo
     )
     controlador.iniciar_sistema()
     bridge = TelemetriaSignalBridge(controlador)
-
 
     # 4. Simulador Virtual integrado (alimenta la interfaz con telemetría en tiempo real)
     simulador = VirtualESP32(

@@ -4,7 +4,7 @@ Orquesta MQTT, contingencia Serial, Watchdog, persistencia en SQLite y buffer lo
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from core.models import EventoRiego, LecturaSensor
 from core.state_machine import ControladorRiego, EstadoSistema
@@ -31,6 +31,7 @@ class M2MBridge:
         self.controlador = controlador
         self.repositorio = repositorio
         self.buffer = local_buffer or LocalBuffer()
+        self._ultimo_estado_telemetria: Dict[str, dict] = {}
 
         # Conectar persistencia automática de eventos de riego si no está definida
         if self.controlador.on_evento_riego is None:
@@ -85,13 +86,14 @@ class M2MBridge:
             logger.error(f"Fallo de SQLite al guardar lectura ({e}). Encolando en buffer local.")
             self.buffer.encolar_lectura(lectura, zona_id=zona_id)
 
-        # 2. Reenviar al ControladorRiego (Paso 7: Decisión y FSM)
-        telemetria_dict = {
-            "zona_id": zona_id,
-            "sensor_id": lectura.sensor_id,
-            lectura.tipo_variable: lectura.valor
-        }
-        self.controlador.recibir_telemetria(telemetria_dict)
+        # 2. Consolidar último estado multivariable de la zona y evaluar en ControladorRiego (Paso 7)
+        estado_zona = self._ultimo_estado_telemetria.setdefault(zona_id, {"zona_id": zona_id})
+        estado_zona["sensor_id"] = lectura.sensor_id
+        estado_zona[lectura.tipo_variable] = lectura.valor
+
+        # Solo disparar evaluación de decisión cuando existe medición real de humedad_suelo
+        if "humedad_suelo" in estado_zona:
+            self.controlador.recibir_telemetria(dict(estado_zona))
 
     def _handle_evento_riego(self, evento: EventoRiego):
         """Persiste el evento generado por el Controlador en la base operativa o encolado."""

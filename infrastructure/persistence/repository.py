@@ -1,12 +1,13 @@
-"""Implementación del Patrón GoF Repository para persistencia en SQLite.
-Aísla al resto del sistema de los detalles del motor de base de datos (Sección 8.3).
+"""Implementación del Patrón GoF Repository para persistencia en SQLite (RepositorioDatos / RepositorioOperativo).
+Aísla al resto del sistema de los detalles del motor de base de datos, garantizando el guardado de lecturas,
+registro de anomalías (Sección 5.4) y cálculo de series temporales (D10, D17).
 """
 import hashlib
 import json
 import logging
 import sqlite3
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
 from core.models import EventoRiego, LecturaSensor, ZonaCultivo
@@ -16,12 +17,11 @@ logger = logging.getLogger("Repository")
 
 
 class RepositorioOperativo:
-    """Encapsula el acceso a la base de datos operativa (operativa.db)."""
+    """Encapsula toda interacción con SQLite (operativa.db): zonas, lecturas, anomalías, series y eventos."""
 
     def __init__(self, db_path: str, enable_wal: bool = True):
         self.db_path = db_path
         self.enable_wal = enable_wal
-        # Inicializar tablas si no existen
         DatabaseManager.init_operativa_db(db_path, enable_wal=enable_wal)
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -30,7 +30,7 @@ class RepositorioOperativo:
     # --- ZONAS DE CULTIVO ---
 
     def guardar_o_actualizar_zona(self, zona: ZonaCultivo):
-        """Persiste o actualiza la parametrización de una ZonaCultivo (Tabla 6)."""
+        """Persiste o actualiza la parametrización de una ZonaCultivo."""
         sql = """
         INSERT INTO zonas_cultivo (
             zona_id, nombre_zona, especie, hc, h_min, h_max, t_min, t_max,
@@ -56,7 +56,7 @@ class RepositorioOperativo:
         try:
             with conn:
                 conn.execute(sql, (
-                    zona.zona_id, zona.nombre_zona, zona.especie, zona.hc, zona.h_min, zona.h_max,
+                    zona.zona_id, zona.nombre_zona, zona.especie_original, zona.hc, zona.h_min, zona.h_max,
                     zona.t_min, zona.t_max, zona.delta_min_minutos, zona.q_ml_s, zona.kc,
                     zona.etapa_fenologica, zona.area_m2, ultimo_riego_str
                 ))
@@ -107,13 +107,58 @@ class RepositorioOperativo:
         finally:
             conn.close()
 
-    # --- LECTURAS DE SENSORES ---
+    # --- LECTURAS DE SENSORES Y REGISTRO DE ANOMALÍAS (Sección 5.4) ---
+
+    def registrar_anomalia_lectura(
+        self,
+        sensor_id: str,
+        tipo_variable: str,
+        valor: Optional[float],
+        motivo: str,
+        zona_id: Optional[str] = None,
+        fecha_hora: Optional[datetime] = None
+    ):
+        """Registra en operativa.db una lectura descartada por validación determinista (Sección 5.4)."""
+        sql = """
+        INSERT INTO anomalias_lectura (id, sensor_id, zona_id, tipo_variable, valor, motivo, fecha_hora)
+        VALUES (?, ?, ?, ?, ?, ?, ?);
+        """
+        ts = (fecha_hora or datetime.now(timezone.utc)).isoformat()
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.execute(sql, (str(uuid4()), sensor_id, zona_id, tipo_variable, valor, motivo, ts))
+        finally:
+            conn.close()
+
+    def obtener_anomalias(self, zona_id: Optional[str] = None, limite: int = 50) -> List[Dict[str, Any]]:
+        """Recupera las anomalías de lectura registradas en operativa.db."""
+        if zona_id:
+            sql = "SELECT * FROM anomalias_lectura WHERE zona_id = ? ORDER BY fecha_hora DESC LIMIT ?;"
+            params: Tuple[Any, ...] = (zona_id, limite)
+        else:
+            sql = "SELECT * FROM anomalias_lectura ORDER BY fecha_hora DESC LIMIT ?;"
+            params = (limite,)
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
     def guardar_lectura(self, lectura: LecturaSensor, zona_id: Optional[str] = None):
-        """Almacena una medición puntual con validación determinista previa."""
-        valida, motivo = lectura.es_valida()
+        """Almacena una medición puntual tras comprobar esValida(). Si es inválida, la descarta y registra anomalía."""
+        valida, motivo = lectura.esValida()
         if not valida:
-            logger.warning(f"Lectura rechazada antes de persistir: {motivo} ({lectura.to_dict()})")
+            logger.warning(f"Lectura inválida descartada y registrada como anomalía: {motivo} ({lectura.to_dict()})")
+            self.registrar_anomalia_lectura(
+                sensor_id=lectura.sensor_id,
+                tipo_variable=lectura.tipo_variable,
+                valor=lectura.valor,
+                motivo=motivo,
+                zona_id=zona_id,
+                fecha_hora=lectura.fecha_hora
+            )
             return
 
         sql = """
@@ -136,18 +181,30 @@ class RepositorioOperativo:
             conn.close()
 
     def guardar_lecturas_batch(self, lecturas: List[LecturaSensor], zona_id: Optional[str] = None):
-        """Inserta un lote de lecturas dentro de una única transacción atómica."""
+        """Inserta un lote de lecturas válidas dentro de una única transacción atómica."""
         if not lecturas:
             return
 
         datos = []
         for l in lecturas:
-            valida, _ = l.es_valida()
+            valida, motivo = l.esValida()
             if valida:
                 datos.append((
                     str(l.id), l.sensor_id, zona_id, l.tipo_variable,
                     l.valor, l.unidad_medida, l.fecha_hora.isoformat()
                 ))
+            else:
+                self.registrar_anomalia_lectura(
+                    sensor_id=l.sensor_id,
+                    tipo_variable=l.tipo_variable,
+                    valor=l.valor,
+                    motivo=motivo,
+                    zona_id=zona_id,
+                    fecha_hora=l.fecha_hora
+                )
+
+        if not datos:
+            return
 
         sql = """
         INSERT INTO lecturas_sensor (id, sensor_id, zona_id, tipo_variable, valor, unidad_medida, fecha_hora)
@@ -184,7 +241,7 @@ class RepositorioOperativo:
         conn = self._get_connection()
         try:
             rows = conn.execute(query, params).fetchall()
-            return [dict(r) for r in reversed(rows)]  # Retornar en orden cronológico ascendente
+            return [dict(r) for r in reversed(rows)]
         finally:
             conn.close()
 
@@ -194,7 +251,7 @@ class RepositorioOperativo:
         tipo_variable: Optional[str] = None,
         limite: int = 500
     ) -> List[Dict[str, Any]]:
-        """Recupera lecturas agrupadas por zona de cultivo para el análisis con Pandas."""
+        """Recupera lecturas agrupadas por zona de cultivo para el análisis de series temporales."""
         query = "SELECT * FROM lecturas_sensor WHERE zona_id = ?"
         params: List[Any] = [zona_id]
 
@@ -209,6 +266,83 @@ class RepositorioOperativo:
         try:
             rows = conn.execute(query, params).fetchall()
             return [dict(r) for r in reversed(rows)]
+        finally:
+            conn.close()
+
+    def obtener_extremos_temperatura_24h(
+        self,
+        zona_id: str,
+        hasta: Optional[datetime] = None,
+        default_tmax: float = 32.0,
+        default_tmin: float = 25.0
+    ) -> Tuple[float, float, float]:
+        """D10: Calcula (Tmax, Tmin, Tmed) en la ventana de 24 h previas para Hargreaves-Samani."""
+        fin = hasta or datetime.now(timezone.utc)
+        inicio = fin - timedelta(hours=24)
+        sql = """
+        SELECT MIN(valor) AS tmin, MAX(valor) AS tmax
+        FROM lecturas_sensor
+        WHERE zona_id = ?
+          AND tipo_variable IN ('temperatura', 'temperatura_aire', 'temperatura_sht')
+          AND fecha_hora >= ? AND fecha_hora <= ?;
+        """
+        conn = self._get_connection()
+        try:
+            row = conn.execute(sql, (zona_id, inicio.isoformat(), fin.isoformat())).fetchone()
+            if row and row["tmax"] is not None and row["tmin"] is not None:
+                tmax = float(row["tmax"])
+                tmin = float(row["tmin"])
+                if tmax <= tmin:
+                    tmax = tmin + 1.0
+                return tmax, tmin, (tmax + tmin) / 2.0
+            return default_tmax, default_tmin, (default_tmax + default_tmin) / 2.0
+        finally:
+            conn.close()
+
+    def obtener_serie_secado_6h(
+        self,
+        zona_id: str,
+        hasta: Optional[datetime] = None,
+        ventana_horas: float = 6.0
+    ) -> Tuple[List[float], List[float]]:
+        """D17 / F23: Devuelve (t_horas_relativas, theta_pct) en ventana de 6 h sin riegos."""
+        fin = hasta or datetime.now(timezone.utc)
+        inicio = fin - timedelta(hours=ventana_horas)
+
+        # Verificar si hubo eventos de riego dentro de la ventana; si hubo, recortar después del último riego + 20 min
+        eventos = self.obtener_eventos_riego(zona_id, limite=20)
+        for ev in eventos:
+            t_ev = datetime.fromisoformat(ev["fecha_hora"])
+            if t_ev.tzinfo is None:
+                t_ev = t_ev.replace(tzinfo=timezone.utc)
+            if inicio <= t_ev <= fin:
+                inicio = max(inicio, t_ev + timedelta(minutes=20))
+
+        sql = """
+        SELECT fecha_hora, valor
+        FROM lecturas_sensor
+        WHERE zona_id = ?
+          AND tipo_variable = 'humedad_suelo'
+          AND fecha_hora >= ? AND fecha_hora <= ?
+        ORDER BY fecha_hora ASC;
+        """
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(sql, (zona_id, inicio.isoformat(), fin.isoformat())).fetchall()
+            if not rows:
+                return [], []
+            t0 = datetime.fromisoformat(rows[0]["fecha_hora"])
+            if t0.tzinfo is None:
+                t0 = t0.replace(tzinfo=timezone.utc)
+            t_horas: List[float] = []
+            thetas: List[float] = []
+            for r in rows:
+                ti = datetime.fromisoformat(r["fecha_hora"])
+                if ti.tzinfo is None:
+                    ti = ti.replace(tzinfo=timezone.utc)
+                t_horas.append((ti - t0).total_seconds() / 3600.0)
+                thetas.append(float(r["valor"]))
+            return t_horas, thetas
         finally:
             conn.close()
 
@@ -251,13 +385,13 @@ class RepositorioOperativo:
             conn.close()
 
     def minutos_desde_ultimo_riego(self, zona_id: str) -> float:
-        """Calcula el tiempo transcurrido en minutos desde el último riego registrado (Sección 8.3)."""
+        """Calcula el tiempo transcurrido en minutos desde el último riego registrado."""
         sql = "SELECT fecha_hora FROM eventos_riego WHERE zona_id = ? AND exitoso = 1 ORDER BY fecha_hora DESC LIMIT 1;"
         conn = self._get_connection()
         try:
             row = conn.execute(sql, (zona_id,)).fetchone()
             if not row:
-                return 999999.0  # Sin riegos previos registrados
+                return 999999.0
 
             ultimo_dt = datetime.fromisoformat(row["fecha_hora"])
             if ultimo_dt.tzinfo is None:
@@ -298,6 +432,10 @@ class RepositorioOperativo:
             conn.close()
 
 
+# Alias formal requerido por la arquitectura POO (Restricción 1.1: RepositorioDatos)
+RepositorioDatos = RepositorioOperativo
+
+
 class RepositorioConocimiento:
     """Encapsula el acceso a la base de datos de conocimiento agronómico (conocimiento.db)."""
 
@@ -310,12 +448,7 @@ class RepositorioConocimiento:
         return DatabaseManager.get_connection(self.db_path, enable_wal=self.enable_wal)
 
     def guardar_documento_idempotente(self, titulo: str, url_o_fuente: str, contenido_texto: str) -> Tuple[str, bool]:
-        """Ingesta idempotente de un documento agronómico (Sección 11.3).
-        
-        Si la URL y el hash son idénticos, no realiza cambios.
-        Si el hash difiere, reemplaza el documento y sus fragmentos en cascada.
-        Retorna (documento_id, hubo_modificacion).
-        """
+        """Ingesta idempotente de un documento agronómico."""
         hash_calc = hashlib.sha256(contenido_texto.encode("utf-8")).hexdigest()
         conn = self._get_connection()
         try:
@@ -323,10 +456,8 @@ class RepositorioConocimiento:
             if row:
                 doc_id = row["id"]
                 if row["hash_contenido"] == hash_calc:
-                    # Mismo contenido, no hay modificación
                     return doc_id, False
                 else:
-                    # Contenido modificado: reemplazar documento y fragmentos
                     with conn:
                         conn.execute("DELETE FROM documento_fuente WHERE id = ?;", (doc_id,))
                         conn.execute(
@@ -335,7 +466,6 @@ class RepositorioConocimiento:
                         )
                     return doc_id, True
 
-            # Documento nuevo
             doc_id = str(uuid4())
             with conn:
                 conn.execute(

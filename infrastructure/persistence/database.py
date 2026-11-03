@@ -1,5 +1,5 @@
 """Gestión de conexiones SQLite con modo WAL y DDL de las bases duales (operativa.db y conocimiento.db).
-Conforme a las Secciones 10.2 y Tabla 7 del informe de ingeniería.
+Conforme a las Secciones 5.4 y 10.2 del informe de ingeniería.
 """
 import os
 import sqlite3
@@ -10,7 +10,7 @@ logger = logging.getLogger("DatabaseManager")
 
 # DDL para la Base Operativa (operativa.db)
 DDL_OPERATIVA = """
--- Tabla de Zonas de Cultivo y Parámetros Configurables (Tabla 6)
+-- Tabla de Zonas de Cultivo y Parámetros Configurables
 CREATE TABLE IF NOT EXISTS zonas_cultivo (
     zona_id TEXT PRIMARY KEY,
     nombre_zona TEXT NOT NULL,
@@ -23,12 +23,12 @@ CREATE TABLE IF NOT EXISTS zonas_cultivo (
     delta_min_minutos REAL NOT NULL,
     q_ml_s REAL NOT NULL,
     kc REAL NOT NULL DEFAULT 1.0,
-    etapa_fenologica TEXT DEFAULT 'Vegetativa',
-    area_m2 REAL DEFAULT 1.0,
+    etapa_fenologica TEXT DEFAULT 'MEDIA',
+    area_m2 REAL DEFAULT 0.07,
     ultimo_riego_timestamp TEXT
 );
 
--- Tabla de Lecturas de Sensores (Telemetría en tiempo real)
+-- Tabla de Lecturas de Sensores (Telemetría validada)
 CREATE TABLE IF NOT EXISTS lecturas_sensor (
     id TEXT PRIMARY KEY,
     sensor_id TEXT NOT NULL,
@@ -39,9 +39,20 @@ CREATE TABLE IF NOT EXISTS lecturas_sensor (
     fecha_hora TEXT NOT NULL
 );
 
--- Índices sobre sensor y marca de tiempo para acelerar consultas de series temporales (Sección 10.2)
 CREATE INDEX IF NOT EXISTS idx_lecturas_sensor_fecha ON lecturas_sensor(sensor_id, fecha_hora);
 CREATE INDEX IF NOT EXISTS idx_lecturas_zona_fecha ON lecturas_sensor(zona_id, tipo_variable, fecha_hora);
+
+-- Tabla de Anomalías de Lecturas Descartadas (Sección 5.4)
+CREATE TABLE IF NOT EXISTS anomalias_lectura (
+    id TEXT PRIMARY KEY,
+    sensor_id TEXT NOT NULL,
+    zona_id TEXT,
+    tipo_variable TEXT NOT NULL,
+    valor REAL,
+    motivo TEXT NOT NULL,
+    fecha_hora TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_anomalias_zona_fecha ON anomalias_lectura(zona_id, fecha_hora);
 
 -- Tabla de Eventos de Riego Ejecutados
 CREATE TABLE IF NOT EXISTS eventos_riego (
@@ -56,7 +67,7 @@ CREATE TABLE IF NOT EXISTS eventos_riego (
 );
 CREATE INDEX IF NOT EXISTS idx_eventos_zona_fecha ON eventos_riego(zona_id, fecha_hora);
 
--- Tabla de Auditoría de Decisiones del Agente de Decisión (Sección 10.2)
+-- Tabla de Auditoría de Decisiones y Paquetes de Diagnóstico
 CREATE TABLE IF NOT EXISTS decisiones_auditoria (
     id TEXT PRIMARY KEY,
     zona_id TEXT NOT NULL,
@@ -73,7 +84,6 @@ CREATE TABLE IF NOT EXISTS decisiones_auditoria (
 
 # DDL para la Base de Conocimiento Agronómico (conocimiento.db)
 DDL_CONOCIMIENTO = """
--- Documentos fuente agronómicos (FAO-56, guías)
 CREATE TABLE IF NOT EXISTS documento_fuente (
     id TEXT PRIMARY KEY,
     titulo TEXT NOT NULL,
@@ -82,7 +92,6 @@ CREATE TABLE IF NOT EXISTS documento_fuente (
     fecha_ingesta TEXT NOT NULL
 );
 
--- Fragmentos de texto con solape (Chunking hasta 1200 chars)
 CREATE TABLE IF NOT EXISTS fragmento (
     id TEXT PRIMARY KEY,
     documento_id TEXT NOT NULL,
@@ -92,7 +101,6 @@ CREATE TABLE IF NOT EXISTS fragmento (
     FOREIGN KEY(documento_id) REFERENCES documento_fuente(id) ON DELETE CASCADE
 );
 
--- Representaciones vectoriales de cada fragmento
 CREATE TABLE IF NOT EXISTS embedding (
     id TEXT PRIMARY KEY,
     fragmento_id TEXT NOT NULL,
@@ -110,13 +118,11 @@ class DatabaseManager:
     @staticmethod
     def get_connection(db_path: str, enable_wal: bool = True, timeout: float = 10.0) -> sqlite3.Connection:
         """Abre y configura una conexión SQLite con modo WAL y llaves foráneas."""
-        # Asegurar directorio padre
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
 
         conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
         conn.row_factory = sqlite3.Row
 
-        # Configuración de rendimiento y concurrencia (Sección 10.2)
         cursor = conn.cursor()
         cursor.execute("PRAGMA foreign_keys = ON;")
         if enable_wal:
