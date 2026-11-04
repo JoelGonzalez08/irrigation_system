@@ -75,6 +75,7 @@ class AppSettings(BaseSettings):
     )
     RAG_TOP_K: int = 4
     LLM_API_KEY: Optional[str] = None
+    GEMINI_API_KEY: Optional[str] = None
     LLM_MODEL: str = "gemini-1.5-flash"
 
     model_config = SettingsConfigDict(

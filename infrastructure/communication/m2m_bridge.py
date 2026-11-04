@@ -7,6 +7,7 @@ import time
 from typing import Dict, Optional
 
 from core.models import EventoRiego, LecturaSensor
+from core.services import FiltroEdafolico
 from core.state_machine import ControladorRiego, EstadoSistema
 from infrastructure.persistence import LocalBuffer, RepositorioOperativo
 from .mqtt_client import MqttCommunicationManager
@@ -26,12 +27,21 @@ class M2MBridge:
         broker_host: str = "localhost",
         broker_port: int = 1883,
         serial_port: str = "COM3",
-        telemetry_timeout_seconds: float = 30.0
+        telemetry_timeout_seconds: float = 30.0,
+        filtro_edafolico: Optional[FiltroEdafolico] = None,
+        habilitar_filtrado: bool = True
     ):
         self.controlador = controlador
         self.repositorio = repositorio
         self.buffer = local_buffer or LocalBuffer()
         self._ultimo_estado_telemetria: Dict[str, dict] = {}
+        self.habilitar_filtrado = habilitar_filtrado
+        self.filtro_edafolico = (
+            filtro_edafolico
+            or getattr(controlador, "filtro_edafolico", None)
+            or FiltroEdafolico()
+        )
+        self._ultima_temperatura: float = 25.0
 
         # Conectar persistencia automática de eventos de riego si no está definida
         if self.controlador.on_evento_riego is None:
@@ -78,22 +88,63 @@ class M2MBridge:
         logger.info("M2MBridge detenido.")
 
     def _handle_lectura_entrante(self, lectura: LecturaSensor, zona_id: str):
-        """Paso 5, 6 y 7 de la Sección 10.1: Persistencia y evaluación lógica."""
+        """Paso 5, 6 y 7 de la Sección 10.1: Persistencia y evaluación lógica con filtrado digital."""
+        valor_original = lectura.valor
+        fue_outlier = False
+
+        if lectura.tipo_variable == "temperatura":
+            self._ultima_temperatura = float(lectura.valor)
+
+        if self.habilitar_filtrado and lectura.tipo_variable == "humedad_suelo" and self.filtro_edafolico:
+            bomba_activa = (
+                self.controlador.actuador.estado_actual
+                if self.controlador and self.controlador.actuador
+                else False
+            )
+            hum_filtrada, fue_outlier = self.filtro_edafolico.filtrar_lectura(
+                humedad_raw=lectura.valor,
+                temperatura_c=self._ultima_temperatura,
+                bomba_activa=bomba_activa
+            )
+            if fue_outlier:
+                logger.warning(
+                    f"[M2MBridge] Outlier de humedad detectado en zona {zona_id}: "
+                    f"{valor_original}% -> Corregido a {hum_filtrada}%"
+                )
+            lectura_a_guardar = LecturaSensor(
+                sensor_id=lectura.sensor_id,
+                tipo_variable=lectura.tipo_variable,
+                valor=hum_filtrada,
+                unidad_medida=lectura.unidad_medida,
+                id=lectura.id,
+                fecha_hora=lectura.fecha_hora,
+            )
+        else:
+            lectura_a_guardar = lectura
+
         # 1. Intentar persistencia en SQLite operativa.db (Paso 5)
         try:
-            self.repositorio.guardar_lectura(lectura, zona_id=zona_id)
+            self.repositorio.guardar_lectura(lectura_a_guardar, zona_id=zona_id)
         except Exception as e:
             logger.error(f"Fallo de SQLite al guardar lectura ({e}). Encolando en buffer local.")
-            self.buffer.encolar_lectura(lectura, zona_id=zona_id)
+            self.buffer.encolar_lectura(lectura_a_guardar, zona_id=zona_id)
 
-        # 2. Consolidar último estado multivariable de la zona y evaluar en ControladorRiego (Paso 7)
+        # 2. Reenviar al ControladorRiego (Paso 7: Decisión y FSM)
+        telemetria_dict = {
+            "zona_id": zona_id,
+            "sensor_id": lectura_a_guardar.sensor_id,
+            lectura_a_guardar.tipo_variable: lectura_a_guardar.valor,
+            "temperatura": self._ultima_temperatura
+        }
+        if lectura.tipo_variable == "humedad_suelo":
+            telemetria_dict["humedad_suelo_raw"] = valor_original
+            telemetria_dict["humedad_suelo_filtrada"] = lectura_a_guardar.valor
+            telemetria_dict["fue_outlier"] = fue_outlier
+
         estado_zona = self._ultimo_estado_telemetria.setdefault(zona_id, {"zona_id": zona_id})
-        estado_zona["sensor_id"] = lectura.sensor_id
-        estado_zona[lectura.tipo_variable] = lectura.valor
+        estado_zona.update(telemetria_dict)
 
-        # Solo disparar evaluación de decisión cuando existe medición real de humedad_suelo
-        if "humedad_suelo" in estado_zona:
-            self.controlador.recibir_telemetria(dict(estado_zona))
+        self.controlador.recibir_telemetria(telemetria_dict)
 
     def _handle_evento_riego(self, evento: EventoRiego):
         """Persiste el evento generado por el Controlador en la base operativa o encolado."""
@@ -136,8 +187,5 @@ class M2MBridge:
         """Hilo de fondo que vacía periódicamente el buffer local cuando SQLite reacciona."""
         while self._running:
             time.sleep(10.0)
-            if self.buffer.total_elementos > 0:
-                try:
-                    self.buffer.flush(self.repositorio)
-                except Exception as e:
-                    logger.debug(f"Flush diferido pendiente: {e}")
+            if self.buffer.contar_pendientes() > 0:
+                self.buffer.sincronizar_con_repositorio(self.repositorio)

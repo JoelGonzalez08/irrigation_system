@@ -79,6 +79,7 @@ from .hardware import (
     pulsos_con_arranque,
     volumen_pulso_ml,
 )
+from .mlops_worker import MLOpsWorker
 from .monitoreo import (
     INTERVALOS,
     KC_ETAPAS,
@@ -92,6 +93,12 @@ from .monitoreo import (
     procesar_ciclo,
     validar_propuesta_agente,
 )
+from .signal_filter import (
+    CompensadorTermico,
+    DetectorAnomaliasHampel,
+    FiltroEdafolico,
+    FiltroKalman1D,
+)
 from .sustrato import PerfilSustrato, estado_suelo_relativo, zona_desde_sustrato
 
 __all__ = [
@@ -101,9 +108,12 @@ __all__ = [
     "MetricasCondicion",
     "PasoSimulacion",
     "LAT_CARTAGENA",
+    "PIMENTON",
+    "RANGOS_PLAUSIBLES",
     "adc_a_theta",
     "ajustar_curva_gravimetrica",
     "coherencia_sondas",
+    "es_kpa",
     "es_valida",
     "luminosidad_saturada",
     "calcular_taw_mm",
@@ -139,6 +149,7 @@ __all__ = [
     "estado_hr",
     "pendiente_secado",
     "procesar_ciclo",
+    "ejecutar_ciclo_principal",
     "decidir_nivel2",
     "invocar_agente_nivel3",
     "validar_propuesta_agente",
@@ -164,4 +175,22 @@ __all__ = [
     "PerfilSustrato",
     "zona_desde_sustrato",
     "estado_suelo_relativo",
+    "LUX_MAX_VEML",
+    "TEMP_PIMENTON",
+    "ajustar_bomba",
+    "calidad_sonda_unica",
+    "corregir_aht21",
+    "es_dia",
+    "estado_temp_pimenton",
+    "estimar_offset_t",
+    "lectura_suelo_permitida",
+    "luz_valida",
+    "mediana_muestras_adc",
+    "pulsos_con_arranque",
+    "volumen_pulso_ml",
+    "FiltroEdafolico",
+    "FiltroKalman1D",
+    "CompensadorTermico",
+    "DetectorAnomaliasHampel",
+    "MLOpsWorker",
 ]

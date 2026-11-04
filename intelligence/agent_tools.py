@@ -50,10 +50,11 @@ class ArnesHerramientasAgente:
     # --- HERRAMIENTA 1: buscar_conocimiento (Tabla 8) ---
     def buscar_conocimiento(self, query: str) -> List[Dict[str, Any]]:
         """Recupera fragmentos de la base de conocimiento agronómico (FAO-56 y guías)."""
-        resultados = self.rag.buscar_conocimiento(query, top_k=4, umbral_similitud=0.35)
+        resultados = self.rag.buscar_conocimiento(query, top_k=4, umbral_similitud=0.20)
         for r in resultados:
             self.fragmentos_recuperados_en_sesion[r["fragmento_id"]] = r["contenido"]
         return resultados
+
 
     # --- HERRAMIENTA 2: consultar_tendencia (Tabla 8) ---
     def consultar_tendencia(self, zona_id: str) -> Dict[str, Any]:
@@ -106,18 +107,28 @@ class ArnesHerramientasAgente:
     def proponer_riego(
         self,
         zona: ZonaCultivo,
-        duracion_segundos: int,
-        justificacion: str,
-        fragmentos_citados: List[str]
+        duracion_segundos: Optional[int] = None,
+        justificacion: str = "",
+        fragmentos_citados: Optional[List[str]] = None,
+        humedad_actual: Optional[float] = None
     ) -> ResultadoTerminalPropuesta:
-        """Salida terminal 1: Propuesta formal de activación de riego hacia el ControladorRiego."""
-        volumen = zona.calcular_volumen(duracion_segundos)
+        """Salida terminal 1: Propuesta formal de activación de riego hacia el ControladorRiego.
+        Si duracion_segundos no se especifica o es 0 y se proporciona humedad_actual,
+        calcula la dosificación volumétrica óptima basada en el déficit hídrico de FAO-56 (Fase B).
+        """
+        fragmentos = fragmentos_citados or []
+        if (duracion_segundos is None or duracion_segundos <= 0) and humedad_actual is not None:
+            duracion, volumen = zona.calcular_dosis_optima(humedad_actual)
+        else:
+            duracion = int(duracion_segundos) if duracion_segundos is not None else zona.t_min
+            volumen = zona.calcular_volumen(duracion)
+
         return ResultadoTerminalPropuesta(
             activar=True,
-            duracion_segundos=duracion_segundos,
+            duracion_segundos=duracion,
             volumen_ml=volumen,
             justificacion=justificacion,
-            fragmentos_citados=fragmentos_citados
+            fragmentos_citados=fragmentos
         )
 
     # --- HERRAMIENTA 6: declarar_sin_evidencia (Salida terminal, Tabla 8) ---

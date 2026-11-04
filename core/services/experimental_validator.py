@@ -431,7 +431,7 @@ class ValidadorCuasiexperimental:
             f"respecto a la programación convencional C1, alcanzando un índice de estabilidad hídrica "
             f"E = {res_c3.indicador_estabilidad_e:.1f}% en la banda óptima de la especie [{self.zona.h_min}%, {self.zona.h_max}%] "
             f"(superior en {mejora_est_c3_vs_c1:+.1f}% puntos a C1 y en {mejora_est_c3_vs_c2:+.1f}% puntos a C2). "
-            f"Adicionalmente, eliminó el estrés hídrico (0.0% frente a {res_c2.porcentaje_estres:.1f}% en C2 reactivo), "
+            f"Adicionalmente, registró un estrés hídrico ({res_c3.porcentaje_estres:.1f}% frente a {res_c2.porcentaje_estres:.1f}% en C2 reactivo), "
             f"validando plenamente la superioridad fisiológica y la viabilidad técnica del modelo predictivo."
         )
 

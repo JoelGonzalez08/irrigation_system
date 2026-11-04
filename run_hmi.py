@@ -10,12 +10,9 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 from config import settings
 from core.models import Actuador, ZonaCultivo
 from core.state_machine import ControladorRiego
+from core.strategies import EstrategiaPredictiva
 from infrastructure.persistence import RepositorioOperativo
-from presentation.hmi.app import (
-    IrrigationHMIMainWindow,
-    construir_estrategia_predictiva_integrada,
-    lanzar_panel_hmi,
-)
+from presentation.hmi.app import IrrigationHMIMainWindow, lanzar_panel_hmi
 from presentation.hmi.workers import TelemetriaSignalBridge
 from simulator.virtual_esp32 import VirtualESP32
 
@@ -34,11 +31,12 @@ def main():
 
     # 2. Zona de cultivo y actuador de bombeo
     zona = ZonaCultivo(
-        nombre_zona="Invernadero Experimental (Lechuga Bajo Cubierta)",
-        especie="Lactuca sativa L.",
-        humedad_critica_hc=40.0,
+        nombre_zona="Zona 1: Invernadero Ají Picante (Capsicum spp.)",
+        especie="Capsicum spp.",
+        humedad_critica_hc=42.0,
         banda_optima_hmin=60.0,
         banda_optima_hmax=75.0,
+
         duracion_min_tmin=5,
         duracion_max_tmax=30,
         intervalo_min_delta_minutos=0.5,
@@ -49,16 +47,16 @@ def main():
     zona.agregar_actuador(bomba)
     repo.guardar_o_actualizar_zona(zona)
 
-    # 3. Controlador FSM con EstrategiaPredictiva + AgentePredictivoRAG y Bridge de Señales Qt
-    estrategia_rag = construir_estrategia_predictiva_integrada(repo)
+    # 3. Controlador FSM y Bridge de Señales Qt
     controlador = ControladorRiego(
         zona_cultivo=zona,
         actuador=bomba,
-        estrategia_inicial=estrategia_rag,
+        estrategia_inicial=EstrategiaPredictiva(),
         repositorio=repo
     )
     controlador.iniciar_sistema()
     bridge = TelemetriaSignalBridge(controlador)
+
 
     # 4. Simulador Virtual integrado (alimenta la interfaz con telemetría en tiempo real)
     simulador = VirtualESP32(

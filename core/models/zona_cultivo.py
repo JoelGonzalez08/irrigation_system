@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
+from .actuador import Actuador
 from .agro_formulas import (
     calcular_dr_mm,
     calcular_indice_agotamiento_ia,
@@ -19,7 +20,6 @@ from .agro_formulas import (
     calcular_volumen_reposicion_ml,
     etc_cultivo,
 )
-from .actuador import Actuador
 from .sensor import Sensor
 
 # Mapa de coeficientes Kc por especie y etapa (Sección 2.3 y 3)
@@ -85,24 +85,36 @@ class ZonaCultivo:
         theta_sat_pct: float = 40.0,
         vpd_optimo: Optional[Tuple[float, float]] = None,
         coeficientes_kc: Optional[Dict[str, float]] = None,
-        avance_etapa: float = 0.0
+        avance_etapa: float = 0.0,
+        # Alias y parámetros de dosificación volumétrica directa (compatibilidad con main)
+        profundidad_radicular_zr_m: Optional[float] = None,
+        eficiencia_riego_eta: Optional[float] = None,
+        volumen_sustrato_litros: Optional[float] = None,
+        humedad_objetivo_theta: Optional[float] = None,
     ):
         self.id: UUID = uuid4()
         self.zona_id: str = zona_id or f"ZONA-{str(self.id)[:8]}"
         self.nombre_zona: str = nombre_zona
         self.especie_original: str = especie
-        self.especie: str = normalizar_especie(especie) if especie in ("Capsicum", "Ocimum", "Ají", "Aji", "Albahaca") else especie
+        self.especie: str = (
+            normalizar_especie(especie)
+            if especie in ("Capsicum", "Ocimum", "Ají", "Aji", "Albahaca")
+            else especie
+        )
 
         es_ocimum = normalizar_especie(especie) == "Ocimum"
 
         # Propiedades del sustrato y geometría (normalizadas a fracción m³/m³ en [0, 1])
         self.theta_fc: float = theta_fc / 100.0 if theta_fc > 1.0 else float(theta_fc)
         self.theta_wp: float = theta_wp / 100.0 if theta_wp > 1.0 else float(theta_wp)
-        self.zr_m: float = float(zr_m)
+        self.zr_m: float = float(profundidad_radicular_zr_m) if profundidad_radicular_zr_m is not None else float(zr_m)
         self.p: float = float(p)
         self.area_m2: float = float(area_m2)
-        self.eta: float = float(eta)
+        self.eta: float = float(eficiencia_riego_eta) if eficiencia_riego_eta is not None else float(eta)
         self.k_cubierta: float = float(k_cubierta)
+        self.volumen_sustrato_l: Optional[float] = (
+            float(volumen_sustrato_litros) if volumen_sustrato_litros is not None else None
+        )
 
         # Caudal y restricciones hidráulicas
         self.q_ml_s: float = float(caudal_bomba_q_ml_s)
@@ -141,11 +153,16 @@ class ZonaCultivo:
         else:
             self.kc = float(self.coeficientes_kc.get(etapa_fenologica, 1.0))
 
-        # Compatibilidad con atributos previos (hc, h_min, h_max)
+        # Compatibilidad con atributos previos (hc, h_min, h_max, theta_target)
         # Si no se especificó humedad_critica_hc, toma el umbral F05 calculado (29.0% ají, 30.0% albahaca)
         self.hc: float = float(humedad_critica_hc) if humedad_critica_hc is not None else self.theta_umbral_pct
         self.h_min: float = float(banda_optima_hmin) if banda_optima_hmin is not None else self.theta_umbral_pct
         self.h_max: float = float(banda_optima_hmax) if banda_optima_hmax is not None else self.theta_sat_pct
+        self.theta_target: float = (
+            float(humedad_objetivo_theta)
+            if humedad_objetivo_theta is not None
+            else (self.h_min + self.h_max) / 2.0
+        )
 
         self.sensores: Dict[str, Sensor] = {}
         self.actuadores: Dict[str, Actuador] = {}
@@ -271,6 +288,8 @@ class ZonaCultivo:
             "vpd_optimo": self.vpd_optimo,
             "coeficientes_kc": dict(self.coeficientes_kc),
             "avance_etapa": self.avance_etapa,
+            "volumen_sustrato_litros": self.volumen_sustrato_l,
+            "humedad_objetivo_theta": self.theta_target,
         }
         params.update(cambios)
         return ZonaCultivo(**params)
@@ -315,6 +334,44 @@ class ZonaCultivo:
     def calcular_volumen(self, tiempo_segundos: float) -> float:
         """Volumen aplicado en un pulso V = Q * t [mL]."""
         return self.q_ml_s * float(tiempo_segundos)
+
+    def calcular_dosis_optima(
+        self,
+        humedad_actual: float,
+        humedad_objetivo: Optional[float] = None
+    ) -> Tuple[int, float]:
+        """Calcula la duración óptima de pulso (s) y volumen bruto (mL) para restituir el déficit hídrico.
+
+        Aplica el balance hídrico volumétrico formal de FAO-56 y física de sustratos:
+        1. V_sustrato (L) = A * Zr * 1000 (o volumen_sustrato_l explícito).
+        2. Déficit volumétrico Delta_theta (%) = max(0.0, theta_target - theta_actual).
+        3. Volumen neto (mL) = V_sustrato (L) * (Delta_theta / 100.0) * 1000.
+        4. Volumen bruto (mL) = V_neto / eta_eficiencia.
+        5. Duración teórica (s) = V_bruto / Q.
+        6. Acotamiento determinista al rango de pulso seguro [t_min, t_max].
+
+        Returns:
+            Tuple[int, float]: (duracion_segundos, volumen_ml_entregado)
+        """
+        target = humedad_objetivo if humedad_objetivo is not None else self.theta_target
+        deficit_pct = max(0.0, target - humedad_actual)
+        if deficit_pct <= 0.0:
+            return 0, 0.0
+
+        # Volumen de sustrato en litros
+        vol_sustrato_l = (
+            self.volumen_sustrato_l
+            if self.volumen_sustrato_l is not None
+            else (self.area_m2 * self.zr_m * 1000.0)
+        )
+
+        vol_neto_ml = vol_sustrato_l * (deficit_pct / 100.0) * 1000.0
+        vol_bruto_ml = vol_neto_ml / max(0.1, self.eta)
+        t_teorico = vol_bruto_ml / max(0.1, self.q_ml_s)
+
+        duracion_acotada = max(self.t_min, min(self.t_max, int(round(t_teorico))))
+        volumen_real_ml = round(duracion_acotada * self.q_ml_s, 2)
+        return duracion_acotada, volumen_real_ml
 
     def calcular_tiempo_hasta_umbral(self, humedad_actual: float, tasa_secado_r_hora: float) -> Optional[float]:
         """Calcula el tiempo hasta el umbral crítico en minutos (para retrocompatibilidad) usando F26."""
