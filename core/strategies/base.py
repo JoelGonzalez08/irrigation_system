@@ -1,8 +1,8 @@
 """Definición base del Patrón GoF Strategy para algoritmos de decisión de riego."""
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 from uuid import UUID, uuid4
 
 
@@ -14,17 +14,23 @@ class DecisionRiego:
     volumen_ml: float = 0.0
     motivo: str = ""
     estrategia: str = "NINGUNA"
+    codigo_decision: str = "NO_REGAR"  # 'REGAR', 'NO_REGAR', 'ESPERAR_INFILTRACION', 'BLOQUEO_SATURACION', 'SIN_DATO_VALIDO'
+    pulsos_fraccionados_s: Tuple[float, ...] = field(default_factory=tuple)
+    volumen_total_reposicion_ml: float = 0.0
 
 
 @dataclass
 class ContextoEvaluacion:
-    """Información ambiental y de cultivo provista a la estrategia para su evaluación."""
+    """Información ambiental, edáfica y de cultivo provista a la estrategia para su evaluación."""
     humedad_suelo: float
     temperatura: float = 25.0
     luminosidad: float = 500.0
     humedad_ambiente: float = 60.0
     hora_actual: Optional[datetime] = None
-    tasa_desecacion_estimada: Optional[float] = None  # %/hora obtenido de Pandas
+    tasa_desecacion_estimada: Optional[float] = None  # %/hora
+    min_desde_riego: Optional[float] = None
+    calidad_lectura: str = "OK"
+    diagnostico: Optional[Dict[str, Any]] = None
 
 
 class EstrategiaRiego(ABC):

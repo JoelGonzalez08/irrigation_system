@@ -1,12 +1,21 @@
 """Controlador de Riego y Orquestador de la Máquina de Estados Finita (FSM).
-Implementa las transiciones completas del Diagrama de Estados UML y las validaciones deterministas.
+Implementa las transiciones completas del Diagrama de Estados UML, el pipeline agrometeorológico
+(D1..D20 / F01..F34), el bloqueo determinista por saturación y el contrato de datos para el LLM.
 """
 import logging
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 from uuid import UUID
 
-from core.models import Actuador, EventoRiego, SensorHumedadSuelo, SensorLuz, SensorTemperatura, ZonaCultivo
+from core.models import Actuador, EventoRiego, LecturaSensor, SensorHumedadSuelo, SensorLuz, SensorTemperatura, ZonaCultivo
+from core.services.etapas import diagnosticar, obtener_etapa, tasa_esperada_pct_h
+from core.services.hardware import (
+    calidad_sonda_unica,
+    corregir_aht21,
+    lectura_suelo_permitida,
+    pulsos_con_arranque,
+)
+from core.services.monitoreo import procesar_ciclo
 from core.strategies import ContextoEvaluacion, DecisionRiego, EstrategiaRiego, EstrategiaUmbralFija
 from .states import (
     EmergencyStopActiveError,
@@ -55,7 +64,6 @@ class ControladorRiego:
         self.ultimo_hum_suelo_raw: Optional[float] = None
         self.ultimo_hum_suelo_filtrada: Optional[float] = None
 
-
         # Estados de la FSM
         self.estado: EstadoSistema = EstadoSistema.INICIALIZANDO
         self.subestado_auto: SubestadoAutomatico = SubestadoAutomatico.MONITOREANDO
@@ -65,10 +73,12 @@ class ControladorRiego:
         self.estado_riego: bool = False
         self.motivo_emergencia: str = ""
 
-        # Gestión de resiliencia
+        # Gestión de resiliencia y último paquete de diagnóstico
         self.reintentos_telemetria: int = 0
         self.max_reintentos_telemetria: int = 3
         self.tasa_desecacion_actual: Optional[float] = None
+        self.ultimo_resultado_ciclo: Optional[Dict[str, Any]] = None
+        self.ultimo_diagnostico: Optional[Dict[str, Any]] = None
 
     def _cambiar_estado(self, nuevo_estado: EstadoSistema, detalle: str = ""):
         """Efectúa una transición de estado y notifica a los observadores (HMI/Logs)."""
@@ -117,6 +127,145 @@ class ControladorRiego:
         logger.info(f"Cambiando estrategia de riego a: {estrategia.tipo}")
         self.estrategia_activa = estrategia
 
+    def evaluar_ciclo_agrometeorologico(
+        self,
+        r1: float,
+        r2: Optional[float] = None,
+        coef_cal: Tuple[float, float] = (-0.054054054, 172.972973),
+        t_c: float = 28.0,
+        hr: float = 70.0,
+        lux: float = 20000.0,
+        tmax24: Optional[float] = None,
+        tmin24: Optional[float] = None,
+        fecha: Optional[datetime] = None,
+        min_desde_riego: Optional[float] = None,
+        serie_h: Optional[Sequence[float]] = None,
+        serie_theta: Optional[Sequence[float]] = None,
+        r_hat: Optional[float] = None,
+        offset_t: float = 0.0,
+        bomba_activa: Optional[bool] = None,
+        s_desde_apagado: float = 999.0,
+        theta_prev: Optional[float] = None,
+        riego_reciente: bool = False,
+        hist_12h: Optional[Sequence[float]] = None,
+        dr_bal: Optional[float] = None,
+        q_medido: Optional[float] = None,
+        t0_medido: float = 0.0,
+        ens160: Optional[Dict[str, float]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Ejecuta el pipeline completo D1..D20 integrando las mitigaciones de hardware (C01..C26)."""
+        ts = fecha or datetime.now(timezone.utc)
+        etapa = obtener_etapa(self.zona.especie, self.zona.etapa_fenologica)
+        kc_actual = etapa.kc(self.zona.avance_etapa)
+
+        # C26: Registro pasivo de ENS160 (eCO2, TVOC, AQI) sin entrar a ninguna fórmula
+        if ens160 and self.repositorio is not None:
+            unidades_ens = {"eco2": "ppm", "tvoc": "ppb", "aqi": "indice"}
+            for var_name, val in ens160.items():
+                k = var_name.lower().strip()
+                if k in unidades_ens and val is not None:
+                    self.repositorio.guardar_lectura(
+                        LecturaSensor(
+                            sensor_id=f"ENS160-{k.upper()}",
+                            valor=float(val),
+                            unidad_medida=unidades_ens[k],
+                            tipo_variable=k,
+                            fecha_hora=ts,
+                        ),
+                        zona_id=self.zona.zona_id,
+                    )
+
+        # Paso A (C15, C25): Guarda de ruido eléctrico del motor en el ADC
+        activa_motor = self.actuador.estado_actual if bomba_activa is None else bomba_activa
+        if not lectura_suelo_permitida(activa_motor, s_desde_apagado):
+            res_bloqueado: Dict[str, Any] = {
+                "permitida_suelo": False,
+                "valida_suelo": False,
+                "calidad": "INVALIDA",
+                "estado_suelo": "SIN_DATO",
+                "pulsos_s": [],
+            }
+            paquete_bloq = diagnosticar(self.zona, etapa, self.zona.avance_etapa, res_bloqueado)
+            self.ultimo_resultado_ciclo = res_bloqueado
+            self.ultimo_diagnostico = paquete_bloq
+            return res_bloqueado, paquete_bloq
+
+        # Paso B (C03, C11, C25): Corrección térmica AHT21 frente a autocalentamiento del ENS160
+        t_real, hr_real, _ = corregir_aht21(t_c, hr, offset_t)
+
+        if (tmax24 is None or tmin24 is None) and self.repositorio is not None:
+            tmax_db, tmin_db, _ = self.repositorio.obtener_extremos_temperatura_24h(self.zona.zona_id, hasta=ts)
+            tmax24 = tmax24 if tmax24 is not None else tmax_db
+            tmin24 = tmin24 if tmin24 is not None else tmin_db
+        tmax_val = tmax24 if tmax24 is not None else max(32.0, t_real)
+        tmin_val = tmin24 if tmin24 is not None else min(25.0, t_real)
+
+        if min_desde_riego is None:
+            if self.repositorio is not None:
+                min_desde_riego = self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id)
+            else:
+                _, min_desde_riego = self.zona.ha_pasado_intervalo_minimo(ts)
+
+        if (serie_h is None or serie_theta is None) and self.repositorio is not None:
+            sh, st = self.repositorio.obtener_serie_secado_6h(self.zona.zona_id, hasta=ts)
+            if len(sh) >= 6:
+                serie_h, serie_theta = sh, st
+
+        # Paso C (C23, C25): Ejecución de procesar_ciclo
+        res = procesar_ciclo(
+            zona=self.zona,
+            kc=kc_actual,
+            r1=r1,
+            r2=r2,
+            coef_cal=coef_cal,
+            t_c=t_real,
+            hr=hr_real,
+            lux=lux,
+            tmax24=tmax_val,
+            tmin24=tmin_val,
+            fecha=ts,
+            min_desde_riego=min_desde_riego,
+            serie_h=serie_h,
+            serie_theta=serie_theta,
+            k_cubierta=self.zona.k_cubierta,
+            r_hat=r_hat,
+        )
+        res["permitida_suelo"] = True
+
+        if "etc" in res:
+            j = ts.timetuple().tm_yday
+            h_fin = ts.hour + (ts.minute / 60.0)
+            res["tasa_horaria_ventana"] = tasa_esperada_pct_h(
+                res["etc"], self.zona.zr_m, h_fin - 6.0, h_fin, j
+            )
+
+        # Paso D (C16, C21, C25): Calidad de sonda única si r2 es None
+        if r2 is None and res.get("valida_suelo", False):
+            res["calidad"] = calidad_sonda_unica(
+                theta=res["theta"],
+                theta_prev=theta_prev,
+                riego_reciente=riego_reciente,
+                hist_12h=list(hist_12h) if hist_12h is not None else [],
+                dr_med=res["dr_mm"],
+                dr_bal=dr_bal,
+                raw_mm=res["raw_mm"],
+                etc_mm_dia=res["etc"],
+            )
+
+        paquete_diagnostico = diagnosticar(self.zona, etapa, self.zona.avance_etapa, res)
+
+        # Paso E (C07, C09, C10, C25): Tiempos del actuador compensando retardo mecánico t0
+        if res.get("valida_suelo", False):
+            q_uso = float(q_medido) if q_medido is not None else self.zona.q_ml_s
+            if t0_medido > 0.0 or q_medido is not None:
+                res["pulsos_s"] = pulsos_con_arranque(
+                    self.zona, res["volumen_bruto_ml"], q_uso, t0_medido
+                )
+
+        self.ultimo_resultado_ciclo = res
+        self.ultimo_diagnostico = paquete_diagnostico
+        return res, paquete_diagnostico
+
     def recibir_telemetria(self, telemetria: dict) -> Optional[DecisionRiego]:
         """Procesa un paquete de telemetría entrante desde la capa M2M."""
         if self.estado == EstadoSistema.PARADA_EMERGENCIA:
@@ -160,30 +309,46 @@ class ControladorRiego:
         # --- MODO AUTOMÁTICO ---
         self.subestado_auto = SubestadoAutomatico.EVALUANDO_ESTRATEGIA
 
+        tasa_desecacion = telemetria.get("tasa_desecacion_estimada", self.tasa_desecacion_actual)
+        if tasa_desecacion is None and self.repositorio is not None:
+            try:
+                from core.services.analysis_service import AnalisisHistorico
+                tasa_desecacion = AnalisisHistorico(self.repositorio).calcular_tasa_desecacion_actual(
+                    self.zona.zona_id
+                )
+                self.tasa_desecacion_actual = tasa_desecacion
+            except Exception as e:
+                logger.debug(f"No se pudo estimar tasa de desecación desde repositorio: {e}")
+
         contexto = ContextoEvaluacion(
             humedad_suelo=hum_suelo,
             temperatura=temp,
             luminosidad=luz,
             humedad_ambiente=hum_amb,
             hora_actual=datetime.now(timezone.utc),
-            tasa_desecacion_estimada=self.tasa_desecacion_actual
+            tasa_desecacion_estimada=tasa_desecacion,
+            calidad_lectura=str(telemetria.get("calidad", "OK")),
+            diagnostico=telemetria.get("diagnostico", self.ultimo_diagnostico),
         )
 
         decision = self.estrategia_activa.evaluar(contexto)
 
         if decision.requiere_riego:
-            # Validación determinista con la zona (Sección 11.5)
-            valida, motivo_invalidez = self.zona.validar_propuesta_riego(decision.duracion_segundos)
+            # Validación determinista con la zona (incluye bloqueo de saturación si aplica)
+            valida, motivo_invalidez = self.zona.validar_propuesta_riego(
+                decision.duracion_segundos,
+                humedad_actual=hum_suelo if self.zona.hc <= self.zona.theta_sat_pct else None
+            )
             if not valida:
                 logger.warning(f"Propuesta de riego rechazada por validación determinista: {motivo_invalidez}")
                 self.subestado_auto = SubestadoAutomatico.MONITOREANDO
                 return DecisionRiego(
                     requiere_riego=False,
                     motivo=f"Rechazado por guardrail: {motivo_invalidez}",
-                    estrategia=decision.estrategia
+                    estrategia=decision.estrategia,
+                    codigo_decision="BLOQUEO_SATURACION" if "saturación" in motivo_invalidez else "NO_REGAR",
                 )
 
-            # Distinguir subestado
             if "PREDICTIVA" in decision.estrategia:
                 self.subestado_auto = SubestadoAutomatico.RIEGO_PREDICTIVO
             else:
@@ -210,7 +375,6 @@ class ControladorRiego:
         self.estado_riego = True
         self.zona.registrar_riego()
 
-        # Calcular volumen mediante Ecuación (2) V = Q * t
         volumen_real = self.zona.calcular_volumen(decision.duracion_segundos)
 
         self.subestado_auto = SubestadoAutomatico.REGISTRANDO_EVENTO
@@ -231,6 +395,7 @@ class ControladorRiego:
                 self._cambiar_estado(EstadoSistema.FALLO_PERSISTENCIA, str(e))
 
         self.estado_riego = False
+        self.actuador.estado_actual = False
         self.subestado_auto = SubestadoAutomatico.MONITOREANDO
 
     def ejecutar_ciclo_riego_manual(self, duracion_segundos: int) -> bool:
@@ -241,7 +406,6 @@ class ControladorRiego:
         if not self.modo_manual:
             raise IrrigationDomainError("Debe conmutar a Modo Manual antes de forzar el riego.")
 
-        # Limitar por duraciones de la zona
         duracion_efectiva = min(duracion_segundos, self.zona.t_max)
         self.subestado_manual = SubestadoManual.RIEGO_MANUAL_ACTIVO
         exito = self.actuador.activar(duracion_efectiva)
@@ -312,5 +476,6 @@ class ControladorRiego:
             "subestado_manual": self.subestado_manual.name if self.modo_manual else None,
             "estrategia_activa": self.estrategia_activa.tipo,
             "motivo_emergencia": self.motivo_emergencia,
-            "bomba_activa": self.actuador.estado_actual
+            "bomba_activa": self.actuador.estado_actual,
+            "ultimo_diagnostico": self.ultimo_diagnostico,
         }

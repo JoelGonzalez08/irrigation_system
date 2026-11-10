@@ -1626,3 +1626,9 @@ if __name__ == "__main__":
     codigo = lanzar_panel_hmi(controlador_demo, bridge_senales=bridge_demo, repositorio=repo)
     simulador.stop()
     sys.exit(codigo)
+
+def construir_estrategia_predictiva_integrada(repositorio=None):
+    from core.strategies import EstrategiaPredictiva
+    from intelligence.rag_engine import AgentePredictivoRAG
+    agente = AgentePredictivoRAG(repositorio=repositorio)
+    return EstrategiaPredictiva(callback_agente_rag=agente.formular_propuesta)

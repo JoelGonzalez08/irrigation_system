@@ -30,7 +30,7 @@
 // --- CONSTANTES DE CALIBRACIÓN Y PARÁMETROS (Tabla 5 y Ecuación 1) ---
 const float RS_AIRE_SECO        = 3200.0; // Lectura ADC en aire seco (0% humedad)
 const float RH_AGUA_SATURACION  = 1350.0; // Lectura ADC en agua/saturación (100% humedad)
-const char* ZONA_ID             = "1";
+const char* ZONA_ID             = "ZONA-01";
 const char* NODO_ID             = "ESP32-CAMPO-01";
 
 // --- CREDENCIALES WI-FI Y BROKER MQTT ---
@@ -40,6 +40,8 @@ const char* MQTT_SERVER         = "192.168.1.100"; // IP del servidor o broker l
 const int   MQTT_PORT           = 1883;
 const char* MQTT_TOPIC_TELEMETRY = "sensores/1";
 const char* MQTT_TOPIC_COMMAND   = "v1/irrigation/ESP32-CAMPO-01/command";
+const char* MQTT_TOPIC_CMD_ZONA  = "v1/irrigation/ZONA-01/command";
+const char* MQTT_TOPIC_CMD_ZONA1 = "v1/irrigation/1/command";
 
 // --- OBJETOS DE HARDWARE Y RED ---
 #define DHTTYPE DHT22
@@ -264,6 +266,8 @@ void conectarMqtt() {
         if (mqttClient.connect(NODO_ID)) {
             Serial.println(" ¡Conectado!");
             mqttClient.subscribe(MQTT_TOPIC_COMMAND);
+            mqttClient.subscribe(MQTT_TOPIC_CMD_ZONA);
+            mqttClient.subscribe(MQTT_TOPIC_CMD_ZONA1);
         } else {
             Serial.print(" Fallo, rc=");
             Serial.print(mqttClient.state());

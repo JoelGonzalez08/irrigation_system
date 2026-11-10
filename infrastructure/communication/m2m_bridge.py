@@ -4,7 +4,7 @@ Orquesta MQTT, contingencia Serial, Watchdog, persistencia en SQLite y buffer lo
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from core.models import EventoRiego, LecturaSensor
 from core.services import FiltroEdafolico
@@ -34,6 +34,7 @@ class M2MBridge:
         self.controlador = controlador
         self.repositorio = repositorio
         self.buffer = local_buffer or LocalBuffer()
+        self._ultimo_estado_telemetria: Dict[str, dict] = {}
         self.habilitar_filtrado = habilitar_filtrado
         self.filtro_edafolico = (
             filtro_edafolico
@@ -140,6 +141,9 @@ class M2MBridge:
             telemetria_dict["humedad_suelo_filtrada"] = lectura_a_guardar.valor
             telemetria_dict["fue_outlier"] = fue_outlier
 
+        estado_zona = self._ultimo_estado_telemetria.setdefault(zona_id, {"zona_id": zona_id})
+        estado_zona.update(telemetria_dict)
+
         self.controlador.recibir_telemetria(telemetria_dict)
 
     def _handle_evento_riego(self, evento: EventoRiego):
@@ -183,8 +187,5 @@ class M2MBridge:
         """Hilo de fondo que vacía periódicamente el buffer local cuando SQLite reacciona."""
         while self._running:
             time.sleep(10.0)
-            if self.buffer.total_elementos > 0:
-                try:
-                    self.buffer.flush(self.repositorio)
-                except Exception as e:
-                    logger.debug(f"Flush diferido pendiente: {e}")
+            if self.buffer.contar_pendientes() > 0:
+                self.buffer.sincronizar_con_repositorio(self.repositorio)
