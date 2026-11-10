@@ -55,10 +55,14 @@ El núcleo del sistema calcula en cada ciclo (15 minutos en operación normal) e
 1. **Conversión y Validación de Sensores (`F01`, `F02`, `D1`–`D3`)**:
    - Conversión capacitiva lineal $\text{ADC} \rightarrow \theta\%$ (`adc_a_theta`) y ajuste por regresión gravimétrica (`ajustar_curva_gravimetrica`).
    - Plausibilidad física dura (`es_valida`) y coherencia espacial o temporal (`coherencia_sondas` / `calidad_sonda_unica`).
-2. **Física del Sustrato en Contenedor (`F03`–`F09`, `D4`–`D7`)**:
-   - **Agua Total Disponible ($\text{TAW}$)**: $\text{TAW} = 1000 \cdot (\theta_{FC} - \theta_{WP}) \cdot Z_r\ [\text{mm}]$.
-   - **Agua Fácilmente Aprovechable ($\text{RAW}$)**: $\text{RAW} = p \cdot \text{TAW}\ [\text{mm}]$.
-   - **Umbral Volumétrico de Riego ($\theta_{\text{umbral}}$)**: $\theta_{\text{umbral}} = 100 \cdot [\theta_{FC} - p \cdot (\theta_{FC} - \theta_{WP})]\ [\%]$.
+2. **Física del Sustrato en Contenedor (`F03`–`F09`, `D4`–`D7` — Suelo Franco-Arenoso / Sandy Loam, Saxton & Rawls 2006 / FAO-56)**:
+   - **Capacidad de Campo ($\theta_{FC}$)**: $\theta_{FC} = 0.18\ (18.0\%)$ a tensión de estabilización capilar de $-33\text{ kPa}$.
+   - **Punto de Marchitamiento Permanente ($\theta_{WP}$)**: $\theta_{WP} = 0.08\ (8.0\%)$ a tensión letal de $-1500\text{ kPa}$ ($-15\text{ bares}$).
+   - **Profundidad Radicular ($Z_r$) y Agotamiento ($p$)**: $Z_r = 0.20\text{ m}$ (constante geométrica del contenedor) y $p = 0.30$ para Pimentón (*Capsicum annuum*).
+   - **Agua Total Disponible ($\text{TAW}$)**: $\text{TAW} = 1000 \cdot (\theta_{FC} - \theta_{WP}) \cdot Z_r = 20.0\text{ mm}$ (Pimentón).
+   - **Agua Fácilmente Aprovechable ($\text{RAW}$)**: $\text{RAW} = p \cdot \text{TAW} = 6.0\text{ mm}$ (Pimentón).
+   - **Umbral Volumétrico de Riego ($\theta_{\text{umbral}}$)**: $\theta_{\text{umbral}} = 100 \cdot [\theta_{FC} - p \cdot (\theta_{FC} - \theta_{WP})] = 15.0\%$ (Pimentón).
+   - **Velocidad de Infiltración Básica ($I_b$)**: $20\text{–}30\text{ mm/h}$ ($25.0\text{ mm/h}$ nominal en suelo franco-arenoso), dictando pausas de infiltración ($\Delta_{\min} = 20\text{ min}$) para evitar escorrentía superficial.
    - **Agotamiento Hídrico ($D_r$) e Índice de Agotamiento ($I_A$)**: $D_r = 1000 \cdot (\theta_{FC} - \theta_{\text{actual}}/100) \cdot Z_r$, $I_A = D_r / \text{RAW}$.
 3. **Termodinámica Psicrométrica y Demanda Evaporativa (`F10`–`F20`, `D12`–`D16`)**:
    - Presión de vapor de saturación de Tetens ($e_s(T)$), presión real ($e_a$) y **Déficit de Presión de Vapor ($\text{VPD} = e_s - e_a\ [\text{kPa}]$)**.
@@ -100,8 +104,9 @@ El módulo `core/services/hardware.py` aísla y corrige las imperfecciones físi
 
 | Variable / Propiedad | Unidad | Significado Técnico y Práctico |
 | :--- | :---: | :--- |
-| `theta_fc` / `theta_fc_pct` | fracción / `%` | **Capacidad de Contenedor ($\theta_{FC}$)**: Humedad máxima que retiene el sustrato tras drenar por gravedad. |
-| `theta_wp` / `theta_wp_pct` | fracción / `%` | **Punto de Marchitez Permanente ($\theta_{WP}$)**: Límite inferior de humedad donde la planta ya no puede extraer agua. |
+| `theta_fc` / `theta_fc_pct` | fracción / `%` | **Capacidad de Campo ($\theta_{FC} = 0.18$ / $18.0\%$ en Franco-Arenoso a $-33\text{ kPa}$)**: Humedad volumétrica estabilizada tras el drenaje gravitacional. |
+| `theta_wp` / `theta_wp_pct` | fracción / `%` | **Punto de Marchitez Permanente ($\theta_{WP} = 0.08$ / $8.0\%$ en Franco-Arenoso a $-1500\text{ kPa}$)**: Límite inferior inaccesible para la raíz. |
+| `ib_mm_h` | $\text{mm/h}$ | **Velocidad de Infiltración Básica ($I_b = 20\text{–}30\text{ mm/h}$)**: Límite físico de absorción del suelo franco-arenoso que regula las pausas entre pulsos. |
 | `zr_m` / `profundidad_radicular_zr_m` | $\text{m}$ | **Profundidad Radicular ($Z_r$)**: Profundidad efectiva de las raíces ($0.20\text{ m}$ en Pimentón/Ají, $0.15\text{ m}$ en Albahaca). |
 | `p` | adim. ($0$–$1$) | **Fracción de Agotamiento Permisible**: Porcentaje del agua disponible que puede consumirse antes de regar sin causar estrés ($0.30$ en Pimentón, $0.25$ en Albahaca). |
 | `taw_mm` | $\text{mm}$ | **Total Available Water ($\text{TAW}$)**: Lámina total de agua útil almacenada entre $\theta_{FC}$ y $\theta_{WP}$. |

@@ -1,6 +1,7 @@
 """Script de lanzamiento directo para la interfaz gráfica HMI en PySide6.
 Permite iniciar la interfaz con un solo clic o comando.
 """
+import argparse
 import os
 import sys
 
@@ -8,9 +9,10 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from config import settings
-from core.models import Actuador, ZonaCultivo
+from core.models import Actuador, LecturaSensor, ZonaCultivo
 from core.state_machine import ControladorRiego
 from core.strategies import EstrategiaPredictiva
+from infrastructure.communication import SerialCommunicationManager
 from infrastructure.persistence import RepositorioOperativo
 from presentation.hmi.app import IrrigationHMIMainWindow, lanzar_panel_hmi
 from presentation.hmi.workers import TelemetriaSignalBridge
@@ -18,9 +20,18 @@ from simulator.virtual_esp32 import VirtualESP32
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Lanzador de interfaz HMI - Sistema de Riego")
+    parser.add_argument("--port", "--serial", default=None, help="Puerto COM del ESP32 físico (ej. COM3 o COM4)")
+    parser.add_argument("--baud", type=int, default=115200, help="Baudrate serial (por defecto 115200)")
+    args = parser.parse_args()
+
     print("=========================================================")
     print("  Iniciando Interfaz HMI - Sistema de Riego Predictivo")
     print("  Tecnología: PySide6 (LGPLv3) + PyQtGraph")
+    if args.port:
+        print(f"  Modo: HARDWARE REAL ESP32 en puerto {args.port} ({args.baud} baudios)")
+    else:
+        print("  Modo: SIMULADOR VIRTUAL (usa --port COMx para hardware real)")
     print("=========================================================")
 
     # 1. Base de datos operativa en modo WAL
@@ -58,27 +69,60 @@ def main():
     bridge = TelemetriaSignalBridge(controlador)
 
 
-    # 4. Simulador Virtual integrado (alimenta la interfaz con telemetría en tiempo real)
-    simulador = VirtualESP32(
-        nodo_id="ESP32-VIRTUAL-01",
-        zona_id="ZONA-01",
-        intervalo_muestreo_segundos=2.0
-    )
+    # 4. Enlace de telemetría: Hardware Real vía USB/Serial o Simulador Virtual
+    simulador = None
+    serial_client = None
 
-    def on_telemetria_llegada(data: dict):
-        controlador.recibir_telemetria(data)
-        bridge.emitir_telemetria(data)
+    if args.port:
+        # Modo Hardware Físico: Conexión Serial con el ESP32 real de Álvaro
+        estado_cache = {"zona_id": "ZONA-01"}
 
-    simulador.on_telemetry_callback = on_telemetria_llegada
-    simulador.start()
-    print("[HMI] Simulador de campo activo. Abriendo ventana gráfica...")
+        def on_lectura_serial(lectura: LecturaSensor, zona_id: str):
+            repo.guardar_lectura(lectura, zona_id=zona_id)
+            estado_cache["zona_id"] = zona_id
+            estado_cache[lectura.tipo_variable] = lectura.valor
+            estado_cache["sensor_id"] = lectura.sensor_id
+            controlador.recibir_telemetria(dict(estado_cache))
+            bridge.emitir_telemetria(dict(estado_cache))
+
+        serial_client = SerialCommunicationManager(
+            port=args.port,
+            baudrate=args.baud,
+            on_lectura_valida=on_lectura_serial
+        )
+        # Conectar el actuador para que los comandos de riego vayan físicamente al ESP32 por USB
+        bomba.comando_callback = lambda cmd, dur: serial_client.enviar_comando(cmd, dur)
+
+        if serial_client.start():
+            print(f"[HMI] Enlace Serial activo con ESP32 físico en {args.port}.")
+        else:
+            print(f"[HMI] AVISO: No se pudo abrir {args.port}. Verifique conexión y permisos.")
+    else:
+        # Modo Simulador Virtual integrado (cuando no hay hardware físico conectado)
+        simulador = VirtualESP32(
+            nodo_id="ESP32-VIRTUAL-01",
+            zona_id="ZONA-01",
+            intervalo_muestreo_segundos=2.0
+        )
+
+        def on_telemetria_llegada(data: dict):
+            controlador.recibir_telemetria(data)
+            bridge.emitir_telemetria(data)
+
+        simulador.on_telemetry_callback = on_telemetria_llegada
+        simulador.start()
+        print("[HMI] Simulador de campo activo. Abriendo ventana gráfica...")
 
     # 5. Ejecutar GUI
     try:
         codigo = lanzar_panel_hmi(controlador, bridge_senales=bridge, repositorio=repo)
     finally:
-        simulador.stop()
-        print("[HMI] Simulador detenido y recursos liberados.")
+        if simulador:
+            simulador.stop()
+            print("[HMI] Simulador detenido y recursos liberados.")
+        if serial_client:
+            serial_client.stop()
+            print("[HMI] Enlace Serial cerrado correctamente.")
     sys.exit(codigo)
 
 
