@@ -93,7 +93,7 @@ class SerialCommunicationManager:
                 data = json.loads(linea)
                 ahora_utc = datetime.now(timezone.utc)
 
-                # Formato compacto del Código 1
+                # 1. Formato compacto (Código 1, Sección 10.1: {"sensor": "humedad_suelo", "valor": 41.8, "unidad": "%"})
                 if "sensor" in data and "valor" in data:
                     zona_id = str(data.get("zona_id", "ZONA-01"))
                     tipo_sensor = str(data["sensor"]).lower()
@@ -107,6 +107,34 @@ class SerialCommunicationManager:
                     valida, _ = lec.es_valida()
                     if valida and self.on_lectura_valida:
                         self.on_lectura_valida(lec, zona_id)
+
+                # 2. Formato agrupado multivariable (del ESP32 en una sola ráfaga)
+                elif any(k in data for k in ("humedad_suelo", "temperatura", "humedad_ambiente", "luminosidad", "adc")):
+                    zona_id = str(data.get("zona_id", "ZONA-01"))
+                    nodo_id = str(data.get("nodo_id", "ESP32-SERIAL"))
+                    mapeo = [
+                        ("humedad_suelo", "%"),
+                        ("temperatura", "°C"),
+                        ("humedad_ambiente", "%"),
+                        ("luminosidad", "lx"),
+                        ("adc", "cuentas"),
+                    ]
+                    for var, un in mapeo:
+                        if var in data and data[var] is not None:
+                            try:
+                                val_f = float(data[var])
+                                lec = LecturaSensor(
+                                    sensor_id=f"{var}-{nodo_id}",
+                                    tipo_variable=var,
+                                    valor=val_f,
+                                    unidad_medida=un,
+                                    fecha_hora=ahora_utc
+                                )
+                                valida, _ = lec.es_valida()
+                                if valida and self.on_lectura_valida:
+                                    self.on_lectura_valida(lec, zona_id)
+                            except (ValueError, TypeError):
+                                continue
 
             except Exception as e:
                 logger.error(f"Error en bucle de lectura serial: {e}")

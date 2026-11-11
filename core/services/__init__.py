@@ -99,7 +99,12 @@ from .signal_filter import (
     FiltroEdafolico,
     FiltroKalman1D,
 )
-from .sustrato import PerfilSustrato, estado_suelo_relativo, zona_desde_sustrato
+from .sustrato import (
+    SUELO_FRANCO_ARENOSO,
+    PerfilSustrato,
+    estado_suelo_relativo,
+    zona_desde_sustrato,
+)
 
 __all__ = [
     "AnalisisHistorico",
@@ -173,6 +178,7 @@ __all__ = [
     "severidad",
     "diagnosticar",
     "PerfilSustrato",
+    "SUELO_FRANCO_ARENOSO",
     "zona_desde_sustrato",
     "estado_suelo_relativo",
     "LUX_MAX_VEML",

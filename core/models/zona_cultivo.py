@@ -72,9 +72,9 @@ class ZonaCultivo:
         etapa_fenologica: str = "MEDIA",
         area_m2: float = 0.07,
         zona_id: Optional[str] = None,
-        # Parámetros físicos del sustrato y contenedor (Sección 2.2)
-        theta_fc: float = 0.35,
-        theta_wp: float = 0.15,
+        # Parámetros físicos del sustrato y contenedor (Sección 2.2 - Suelo Franco-Arenoso / Sandy Loam, Saxton & Rawls 2006 / FAO-56)
+        theta_fc: float = 0.18,
+        theta_wp: float = 0.08,
         zr_m: float = 0.20,
         p: float = 0.30,
         eta: float = 0.90,
@@ -86,6 +86,7 @@ class ZonaCultivo:
         vpd_optimo: Optional[Tuple[float, float]] = None,
         coeficientes_kc: Optional[Dict[str, float]] = None,
         avance_etapa: float = 0.0,
+        velocidad_infiltracion_ib_mm_h: float = 25.0,
         # Alias y parámetros de dosificación volumétrica directa (compatibilidad con main)
         profundidad_radicular_zr_m: Optional[float] = None,
         eficiencia_riego_eta: Optional[float] = None,
@@ -116,28 +117,32 @@ class ZonaCultivo:
             float(volumen_sustrato_litros) if volumen_sustrato_litros is not None else None
         )
 
-        # Caudal y restricciones hidráulicas
+        # Caudal, infiltración básica Ib (20-30 mm/h Franco-Arenoso) y restricciones hidráulicas
         self.q_ml_s: float = float(caudal_bomba_q_ml_s)
+        self.ib_mm_h: float = float(velocidad_infiltracion_ib_mm_h)
         self.t_min: int = int(duracion_min_tmin)
         self.t_max: int = int(duracion_max_tmax)
         self.delta_min_minutos: float = float(intervalo_min_delta_minutos)
 
         # Umbrales y bandas de humedad del sustrato (Sección 2.2 y 4.1)
+        # Se calculan dinámicamente a partir de theta_FC, theta_WP y p si no se proveen explícitamente
         self.theta_sat_pct: float = float(theta_sat_pct)
+        taw_pct = (self.theta_fc - self.theta_wp) * 100.0
+        umbral_calc = self.theta_umbral_pct
         self.lim_muy_bueno_pct: float = (
             float(lim_muy_bueno_pct)
             if lim_muy_bueno_pct is not None
-            else (31.5 if es_ocimum else 31.0)
+            else round(self.theta_fc * 100.0 - 0.70 * self.p * taw_pct, 4)
         )
         self.lim_estandar_inf_pct: float = (
             float(lim_estandar_inf_pct)
             if lim_estandar_inf_pct is not None
-            else (29.0 if es_ocimum else 28.0)
+            else round(umbral_calc - 0.05 * taw_pct, 4)
         )
         self.lim_critico_pct: float = (
             float(lim_critico_pct)
             if lim_critico_pct is not None
-            else (21.0 if es_ocimum else 20.0)
+            else round((self.theta_wp * 100.0) + 0.25 * taw_pct, 4)
         )
         self.vpd_optimo: Tuple[float, float] = vpd_optimo or ((0.60, 1.00) if es_ocimum else (0.80, 1.20))
 
@@ -288,6 +293,7 @@ class ZonaCultivo:
             "vpd_optimo": self.vpd_optimo,
             "coeficientes_kc": dict(self.coeficientes_kc),
             "avance_etapa": self.avance_etapa,
+            "velocidad_infiltracion_ib_mm_h": self.ib_mm_h,
             "volumen_sustrato_litros": self.volumen_sustrato_l,
             "humedad_objetivo_theta": self.theta_target,
         }
@@ -415,15 +421,19 @@ class ZonaCultivo:
 
 # =============================================================================
 # PARAMETRIZACIÓN DE LAS DOS ZONAS BASE DEL PROYECTO (Tarea 1 / Sección 2.2)
+# Suelo Franco-Arenoso (Sandy Loam) según Saxton & Rawls (USDA, 2006) y FAO-56:
+# - Capacidad de Campo (theta_FC a -33 kPa) = 0.18 (18.0%)
+# - Punto de Marchitamiento Permanente (theta_WP a -1500 kPa) = 0.08 (8.0%)
+# - Velocidad de Infiltración Básica (Ib) = 20 a 30 mm/h (25.0 mm/h nominal)
 # =============================================================================
 AJI = ZonaCultivo(
     zona_id="ZONA-AJI-01",
-    nombre_zona="Zona 1 - Pimentón / Ají (Capsicum annuum)",
+    nombre_zona="Zona 1 - Pimentón / Ají (Capsicum annuum) - Suelo Franco-Arenoso",
     especie="Capsicum",
     etapa_fenologica="MEDIA",
     coeficiente_kc=1.05,
-    theta_fc=0.35,
-    theta_wp=0.15,
+    theta_fc=0.18,
+    theta_wp=0.08,
     zr_m=0.20,
     p=0.30,
     area_m2=0.07,
@@ -433,11 +443,12 @@ AJI = ZonaCultivo(
     duracion_max_tmax=15,
     intervalo_min_delta_minutos=20.0,
     k_cubierta=1.0,
-    lim_muy_bueno_pct=31.0,
-    lim_estandar_inf_pct=28.0,
-    lim_critico_pct=20.0,
+    lim_muy_bueno_pct=16.0,
+    lim_estandar_inf_pct=14.0,
+    lim_critico_pct=10.5,
     theta_sat_pct=40.0,
     vpd_optimo=(0.80, 1.20),
+    velocidad_infiltracion_ib_mm_h=25.0,
 )
 
 # C05 / C22: Alias taxonómico para Pimentón (Capsicum annuum)
@@ -445,12 +456,12 @@ PIMENTON = AJI
 
 ALBAHACA = ZonaCultivo(
     zona_id="ZONA-ALBAHACA-02",
-    nombre_zona="Zona 2 - Albahaca (Ocimum basilicum)",
+    nombre_zona="Zona 2 - Albahaca (Ocimum basilicum) - Suelo Franco-Arenoso",
     especie="Ocimum",
     etapa_fenologica="MADUREZ",
     coeficiente_kc=0.59,
-    theta_fc=0.35,
-    theta_wp=0.15,
+    theta_fc=0.18,
+    theta_wp=0.08,
     zr_m=0.15,
     p=0.25,
     area_m2=0.07,
@@ -460,9 +471,10 @@ ALBAHACA = ZonaCultivo(
     duracion_max_tmax=12,
     intervalo_min_delta_minutos=20.0,
     k_cubierta=1.0,
-    lim_muy_bueno_pct=31.5,
-    lim_estandar_inf_pct=29.0,
-    lim_critico_pct=21.0,
+    lim_muy_bueno_pct=16.25,
+    lim_estandar_inf_pct=14.5,
+    lim_critico_pct=10.5,
     theta_sat_pct=40.0,
     vpd_optimo=(0.60, 1.00),
+    velocidad_infiltracion_ib_mm_h=25.0,
 )

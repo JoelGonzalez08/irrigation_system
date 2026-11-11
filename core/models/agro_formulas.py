@@ -393,7 +393,7 @@ def calcular_pulsos_riego(
 def calcular_indicador_estabilidad_f31(
     lecturas_theta_pct: Sequence[float],
     theta_umbral_pct: float,
-    theta_fc_pct: float = 35.0
+    theta_fc_pct: float = 18.0
 ) -> float:
     """F31 (Estabilidad hídrica E). E = 100 * T_[theta_umbral, theta_FC] / T_total [%]."""
     arr = np.asarray(lecturas_theta_pct, dtype=float)

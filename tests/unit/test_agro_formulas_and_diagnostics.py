@@ -57,38 +57,45 @@ from infrastructure.persistence import RepositorioDatos
 
 
 def test_tarea1_zonas_canonicas_y_formulas_base():
-    """Verifica la parametrización de Zona 1 (Ají) y Zona 2 (Albahaca) y las fórmulas F03, F04, F05, F28, F29, F30."""
-    # Zona 1: Ají (Capsicum spp.), Zr=0.20 m, p=0.30, theta_FC=35%, theta_WP=15%
+    """Verifica la parametrización de Zona 1 (Ají) y Zona 2 (Albahaca) en Suelo Franco-Arenoso (Sandy Loam, Saxton & Rawls 2006)
+    con theta_FC=0.18 (-33 kPa), theta_WP=0.08 (-1500 kPa) y las fórmulas F03, F04, F05, F28, F29, F30.
+    """
+    # Zona 1: Ají (Capsicum spp.), Zr=0.20 m, p=0.30, theta_FC=18%, theta_WP=8%
     assert AJI.especie == "Capsicum"
+    assert AJI.theta_fc == pytest.approx(0.18, abs=1e-4)
+    assert AJI.theta_wp == pytest.approx(0.08, abs=1e-4)
     assert AJI.zr_m == 0.20
     assert AJI.p == 0.30
-    assert AJI.taw_mm == pytest.approx(40.0, abs=1e-3)
-    assert AJI.raw_mm == pytest.approx(12.0, abs=1e-3)
-    assert AJI.theta_umbral_pct == pytest.approx(29.0, abs=1e-3)
-    assert AJI.dr_mm(29.0) == pytest.approx(12.0, abs=1e-3)
+    assert AJI.ib_mm_h == pytest.approx(25.0, abs=1e-3)
+    assert AJI.taw_mm == pytest.approx(20.0, abs=1e-3)
+    assert AJI.raw_mm == pytest.approx(6.0, abs=1e-3)
+    assert AJI.theta_umbral_pct == pytest.approx(15.0, abs=1e-3)
+    assert AJI.dr_mm(15.0) == pytest.approx(6.0, abs=1e-3)
 
-    # Volumen bruto en el umbral (Dr = RAW = 12 mm): 12 * 0.07 / 0.90 * 1000 = 933.33 mL -> 4 pulsos de 11.67 s
+    # Volumen bruto en el umbral (Dr = RAW = 6 mm): 6 * 0.07 / 0.90 * 1000 = 466.67 mL -> 2 pulsos de 11.67 s
     v_aji = AJI.volumen_ml(AJI.raw_mm)
     pulsos_aji = AJI.pulsos_s(v_aji)
-    assert v_aji == pytest.approx(933.33, abs=0.1)
-    assert len(pulsos_aji) == 4
+    assert v_aji == pytest.approx(466.67, abs=0.1)
+    assert len(pulsos_aji) == 2
     assert pulsos_aji[0] == pytest.approx(11.67, abs=0.1)
     assert all(AJI.t_min <= p <= AJI.t_max for p in pulsos_aji)
 
-    # Zona 2: Albahaca (Ocimum basilicum), Zr=0.15 m, p=0.25, theta_FC=35%, theta_WP=15%
+    # Zona 2: Albahaca (Ocimum basilicum), Zr=0.15 m, p=0.25, theta_FC=18%, theta_WP=8%
     assert ALBAHACA.especie == "Ocimum"
+    assert ALBAHACA.theta_fc == pytest.approx(0.18, abs=1e-4)
+    assert ALBAHACA.theta_wp == pytest.approx(0.08, abs=1e-4)
     assert ALBAHACA.zr_m == 0.15
     assert ALBAHACA.p == 0.25
-    assert ALBAHACA.taw_mm == pytest.approx(30.0, abs=1e-3)
-    assert ALBAHACA.raw_mm == pytest.approx(7.5, abs=1e-3)
-    assert ALBAHACA.theta_umbral_pct == pytest.approx(30.0, abs=1e-3)
-    assert ALBAHACA.dr_mm(30.0) == pytest.approx(7.5, abs=1e-3)
+    assert ALBAHACA.taw_mm == pytest.approx(15.0, abs=1e-3)
+    assert ALBAHACA.raw_mm == pytest.approx(3.75, abs=1e-3)
+    assert ALBAHACA.theta_umbral_pct == pytest.approx(15.5, abs=1e-3)
+    assert ALBAHACA.dr_mm(15.5) == pytest.approx(3.75, abs=1e-3)
 
-    # Volumen bruto en el umbral para Albahaca (Dr = RAW = 7.5 mm): 7.5 * 0.07 / 0.90 * 1000 = 583.33 mL -> 3 pulsos
+    # Volumen bruto en el umbral para Albahaca (Dr = RAW = 3.75 mm): 3.75 * 0.07 / 0.90 * 1000 = 291.67 mL -> 2 pulsos
     v_alb = ALBAHACA.volumen_ml(ALBAHACA.raw_mm)
     pulsos_alb = ALBAHACA.pulsos_s(v_alb)
-    assert v_alb == pytest.approx(583.33, abs=0.1)
-    assert len(pulsos_alb) == 3
+    assert v_alb == pytest.approx(291.67, abs=0.1)
+    assert len(pulsos_alb) == 2
     assert all(ALBAHACA.t_min <= p <= ALBAHACA.t_max for p in pulsos_alb)
 
     # F30: Respuesta esperada por cada 100 mL (0.64% en ají y 0.86% en albahaca)
@@ -259,8 +266,8 @@ def test_tarea4_compuerta_invoca_nivel3_positiva():
     """
     etapa = ETAPAS[("Capsicum", "MEDIA")]
     fecha = datetime(2026, 10, 24, 13, 0, tzinfo=timezone.utc)
-    # Con coef_cal=(-0.05, 130.0) y R=2000 -> theta = 30.0% (estado BUENO en Ají: 29.0 < 30.0 < 31.0)
-    coef_cal = (-0.05, 130.0)
+    # Con coef_cal=(-0.05, 115.5) y R=2000 -> theta = 15.5% (estado BUENO en Ají franco-arenoso: 15.0 < 15.5 < 16.0)
+    coef_cal = (-0.05, 115.5)
 
     res = procesar_ciclo(
         zona=AJI,
@@ -275,7 +282,7 @@ def test_tarea4_compuerta_invoca_nivel3_positiva():
         tmin24=25.0,
         fecha=fecha,
         min_desde_riego=45.0,  # >= 20 min
-        r_hat=0.80,            # t_umbral = (30.0 - 29.0) / 0.80 = 1.25 h (INMINENTE)
+        r_hat=0.40,            # t_umbral = (15.5 - 15.0) / 0.40 = 1.25 h (INMINENTE)
     )
     paquete = diagnosticar(AJI, etapa, 1.0, res)
 
@@ -288,7 +295,7 @@ def test_tarea5_estrategia_umbral_fijo_autonoma_y_fraccionamiento():
     """Verifica que EstrategiaUmbralFijo opere autónomamente en Nivel 2 respetando:
     - Bloqueo determinista de saturación (theta > 40.0%)
     - Espera por infiltración (min_desde_riego < 20 min)
-    - Fraccionamiento hidráulico [t_min, t_max] en el umbral (29.0% ají, 30.0% albahaca)
+    - Fraccionamiento hidráulico [t_min, t_max] en el umbral de suelo franco-arenoso (15.0% ají, 15.5% albahaca)
     """
     estrategia_aji = EstrategiaUmbralFijo(zona=AJI)
 
@@ -297,18 +304,18 @@ def test_tarea5_estrategia_umbral_fijo_autonoma_y_fraccionamiento():
     assert dec_sat.requiere_riego is False
     assert dec_sat.codigo_decision == "BLOQUEO_SATURACION"
 
-    # 2. Espera por infiltración (theta = 28.5% <= 29.0%, pero min_desde_riego = 10 min < 20 min)
-    dec_esp = estrategia_aji.evaluar(ContextoEvaluacion(humedad_suelo=28.5, min_desde_riego=10.0))
+    # 2. Espera por infiltración (theta = 14.5% <= 15.0%, pero min_desde_riego = 10 min < 20 min)
+    dec_esp = estrategia_aji.evaluar(ContextoEvaluacion(humedad_suelo=14.5, min_desde_riego=10.0))
     assert dec_esp.requiere_riego is False
     assert dec_esp.codigo_decision == "ESPERAR_INFILTRACION"
 
-    # 3. Activación en el umbral (theta = 29.0%, min_desde_riego = 25 min >= 20 min)
-    dec_regar = estrategia_aji.evaluar(ContextoEvaluacion(humedad_suelo=29.0, min_desde_riego=25.0))
+    # 3. Activación en el umbral (theta = 15.0%, min_desde_riego = 25 min >= 20 min)
+    dec_regar = estrategia_aji.evaluar(ContextoEvaluacion(humedad_suelo=15.0, min_desde_riego=25.0))
     assert dec_regar.requiere_riego is True
     assert dec_regar.codigo_decision == "REGAR"
     assert AJI.t_min <= dec_regar.duracion_segundos <= AJI.t_max
-    assert len(dec_regar.pulsos_fraccionados_s) == 4
-    assert dec_regar.volumen_total_reposicion_ml == pytest.approx(933.33, abs=0.1)
+    assert len(dec_regar.pulsos_fraccionados_s) == 2
+    assert dec_regar.volumen_total_reposicion_ml == pytest.approx(466.67, abs=0.1)
 
 
 def test_perfil_sustrato_adaptativo():
@@ -409,7 +416,7 @@ def test_hardware_mitigaciones_c01_a_c26():
     fecha = datetime(2026, 10, 24, 12, 30, tzinfo=timezone.utc)
     res_ciclo = ejecutar_ciclo_principal(
         r1=2000.0,
-        coef_cal=(-0.05, 129.0),  # R=2000 -> theta = 29.0% (umbral)
+        coef_cal=(-0.05, 115.0),  # R=2000 -> theta = 15.0% (umbral suelo franco-arenoso)
         t_leida=31.0,
         hr_leida=60.0,
         offset_t=3.0,             # T_real = 28.0 °C
@@ -420,10 +427,10 @@ def test_hardware_mitigaciones_c01_a_c26():
         min_desde_riego=30.0,
         bomba_activa=False,
         s_desde_apagado=60.0,
-        theta_prev=29.0,
+        theta_prev=15.0,
         riego_reciente=False,
-        hist_12h=[29.0] * 48,     # Sonda congelada -> ADVERTENCIA -> SONDA_SOSPECHOSA
-        dr_bal=12.0,
+        hist_12h=[15.0] * 48,     # Sonda congelada -> ADVERTENCIA -> SONDA_SOSPECHOSA
+        dr_bal=6.0,
         q_medido=16.0,
         t0_medido=0.8,
         zona=PIMENTON,
