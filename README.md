@@ -1,165 +1,222 @@
 # Sistema Ciberfísico de Riego Inteligente y Predictivo en Agricultura Bajo Cubierta
 
-Implementación integral de software en **Python 3.10+** basada en **Arquitectura Limpia de 4 Capas**, **Patrones de Diseño GoF** (`State`, `Strategy`, `Repository`, `Observer`), **Modelo Agrometeorológico FAO-56 / Tetens / Hargreaves-Samani**, **Capa de Mitigación de Hardware Físico (`hardware.py`)**, **Filtrado Digital Edafológico (Kalman 1D + Hampel)** e **Inteligencia Artificial Híbrida (Regresión + RAG sobre ChromaDB + Gemini API)**.
+> **Universidad Tecnológica de Bolívar (UTB) — Cartagena de Indias, Colombia**  
+> Implementación integral en **Python 3.10+ / 3.12+** basada en **Arquitectura Limpia y Modular (POO)**, **Patrones GoF** (`Strategy`, `State`, `Repository`, `Adapter`, `Observer`), **Modelo Agrometeorológico FAO-56 / Tetens / Hargreaves-Samani / Saxton & Rawls (2006)**, **Capa de Mitigación de Hardware Físico (`hardware.py`)**, **Gobernanza Human-In-The-Loop (HITL)** y **RAG Agéntico de Nivel 3 (Google Gemini 2.0 Flash + Fallback Local Determinista)**.
 
 ---
 
-## Arquitectura del Sistema (4 Capas)
+## 1. ¿Qué es este sistema y cuál es su propósito? (Explicación Sencilla)
 
-El repositorio materializa una separación estricta de responsabilidades entre el **Plano de Control Determinista (Niveles 1 y 2)** y el **Plano de Inferencia Cognitiva (Nivel 3)**:
+El objetivo fundamental de este sistema es responder con precisión científica a dos preguntas críticas para el agricultor: **¿CUÁNDO regar?** y **¿CUÁNTO regar?**, resolviendo dos grandes desafíos de la agricultura protegida en climas cálidos (como el de Cartagena de Indias):
+
+1. **Ahorro Inteligente de Agua:** No regar "a ojo" ni por temporizadores ciegos. Si a una planta le faltan 180 mL de agua, el sistema calcula y bombea exactamente esos 180 mL. Si se avecina lluvia o el suelo ya está húmedo, el sistema bloquea el riego para evitar el desperdicio del recurso hídrico y el lavado de nutrientes.
+2. **Cuidado y Salud del Cultivo (*Capsicum annuum* - Pimentón/Ají):** El exceso de agua asfixia la raíz en maceta y genera hongos mortales (*Phytophthora*); la falta de agua en horas de calor extremo (>32 °C) provoca que la planta aborte sus flores y marchite sus hojas. El sistema monitorea el microclima continuamente, filtra las imperfecciones de los sensores de bajo costo y anticipa preventivamente el estrés de la planta antes de que sufra daño.
+
+> **Principio Supremo del Sistema:**  
+> *"El LLM propone, pero el código dispone"*.  
+> La Inteligencia Artificial razona, diagnostica y propone anticipaciones hídricas, pero la seguridad física de la bomba y la integridad del cultivo están gobernadas por **guardrails deterministas en código** que nadie puede violar.
+
+---
+
+## 2. Arquitectura del Sistema en 3 Niveles Operativos
+
+El sistema opera bajo una jerarquía estricta de 3 niveles desacoplados:
+
+```text
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                        ARQUITECTURA CIBERFÍSICA DE 3 NIVELES                           │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│ NIVEL 1: NODO FÍSICO (ESP32 + SENSORES + BOMBA)                                        │
+│ • Sonda de suelo capacitiva v1.2 (ADC)                                                 │
+│ • Sensor I²C AHT21 (Temperatura y Humedad Ambiental) + ENS160 (Gases/CO2/TVOC)         │
+│ • Sensor I²C VEML7700 (Luminosidad solar hasta 120,000 lux)                            │
+│ • Mini-Bomba R385 (12V) con módulo driver L298N                                        │
+│ • Enlace M2M bidireccional por USB/Serial (115200 baudios) o Wi-Fi/MQTT                │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│ NIVEL 2: MOTOR DETERMINISTA FAO-56 + HARDWARE MITIGATIONS                              │
+│ • Filtrado Digital Edafológico (Hampel contra outliers + Kalman 1D contra ruido ADC)   │
+│ • Mitigaciones físicas de hardware (C01..C26 en core/services/hardware.py)             │
+│ • Suelo Franco-Arenoso (Sandy Loam Saxton & Rawls 2006: θ_FC=0.18, θ_WP=0.08, RAW=6mm)│
+│ • Catálogo de 34 Fórmulas F01..F34 y 20 Variables Derivadas D1..D20                   │
+│ • Contrato Diagnóstico Determinista (diagnosticar()) con compuerta invoca_nivel3       │
+│ • Máquina de Estados Finita (ControladorRiego con 8 estados/subestados UML)            │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│ NIVEL 3: RAG AGÉNTICO COGNITIVO & GOBERNANZA HITL                                      │
+│ • Cerebro: Google Gemini 2.0 Flash (REST v1beta / SDK google-genai) Function Calling   │
+│ • Fallback de contingencia: AgentePredictivoRAG 100% local y determinista (offline)   │
+│ • Base de Conocimiento de 3 Capas (Agronomía, Reglas del Sistema, Telemetría Dinámica)│
+│ • Arnés cerrado de 9 herramientas tipadas (agent_tools.py)                             │
+│ • Guardrail Cuádruple en código (validar_propuesta_agente)                             │
+│ • Gobernanza Human-In-The-Loop (TicketHITL ante anomalías de sensor o calor crítico)   │
+│ • Control de Costos FinOps (Cooldown Lock de 30 min y consumo < 10 llamadas/día)       │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. ¿Cómo Funciona el RAG Agéntico de Nivel 3?
+
+El sistema cuenta con un Agente Agronómico Autónomo estructurado en **4 piezas clave** y gobernado por principios no funcionales estrictos:
+
+### 3.1. Las 3 Capas de Conocimiento del RAG
+1. **Capa 1 — Estática (Agronomía y Suelos):**  
+   Tablas certificadas del USDA / Saxton & Rawls (2006) para **Suelo Franco-Arenoso** ($\theta_{FC}=18\%$, $\theta_{WP}=8\%$, $\text{TAW}=20\text{ mm}$, $\text{RAW}=6\text{ mm}$, $\theta_{\text{umbral}}=15.0\%$, $I_b=25\text{ mm/h}$) y fisiología térmica del *Capsicum annuum* (18–27 °C diurno, 15–18 °C nocturno).
+2. **Capa 2 — Sistema (Código y Reglas de Negocio):**  
+   Documento [`intelligence/knowledge_base/reglas_motor_determinista_y_hardware.md`](file:///c:/Users/USUARIO/irrigation_system/intelligence/knowledge_base/reglas_motor_determinista_y_hardware.md) con las ecuaciones `F01` a `F34`, reglas de bloqueo de relés (`BLOQUEO_SATURACION`, `ESPERAR_INFILTRACION`) y mitigaciones de hardware.
+3. **Capa 3 — Dinámica (Telemetría en Vivo y Balance FAO-56):**  
+   Inyección directa del Contrato Diagnóstico JSON (`diagnosticar()`), déficit radicular actual $D_r$, índice de estrés $I_A$, $\text{VPD}$, $ET_c$ y pronóstico horario en vivo de Open-Meteo para Cartagena.
+
+### 3.2. ¿Dónde se guardan y cómo se agregan nuevos documentos?
+El sistema incluye adaptadores desacoplados (`IVectorStore` e `IObjectStore`) que permiten operar localmente con **SQLite (`conocimiento.db`)** y conmutar a la nube con **Supabase (`pgvector`)** y **MinIO** mediante variables de entorno en `.env`.
+
+* **Para agregar Manuales en PDF (`.pdf`):**  
+  Deposita los archivos en la carpeta:
+  ```text
+  data/manuales_pdf/
+  ```
+  El pipeline [`intelligence/ingestion/pdf_loader.py`](file:///c:/Users/USUARIO/irrigation_system/intelligence/ingestion/pdf_loader.py) escanea los PDFs, **convierte automáticamente las tablas numéricas a Markdown tabular** (| Col1 | Col2 |), divide en bloques de 1200 caracteres con solape de 150 y genera embeddings vectoriales BGE-M3 (384 dimensiones) de forma idempotente.
+* **Para agregar Documentos en Markdown (`.md`):**  
+  Colócalos directamente en:
+  ```text
+  intelligence/knowledge_base/
+  ```
+
+### 3.3. Arnés de 9 Herramientas Cerradas (`intelligence/agent_tools.py`)
+El modelo no escribe código libre ni inventa acciones; razona en un bucle ReAct (máximo 6 pasos) utilizando exclusivamente 9 herramientas fuertemente tipadas:
+1. `buscar_conocimiento`: Recupera fragmentos de Saxton & Rawls, FAO-56 y reglas del sistema.
+2. `consultar_tendencia`: Obtiene la tasa empírica de desecación $dH/dt$ (%/h) de la maceta.
+3. `predecir_tiempo_a_umbral`: Modelo Gradient Boosting que proyecta en cuántos minutos se alcanzará el umbral crítico $\theta_{\text{umbral}}$.
+4. `consultar_pronostico`: Consulta en vivo lluvia y $ET_0$ externa en Open-Meteo.
+5. `proponer_riego`: Salida terminal formal con dosificación y tren de pulsos fraccionados.
+6. `declarar_sin_evidencia`: Salida terminal de contención cuando la humedad es adecuada.
+7. `consultar_balance_fao56`: Retorna el contrato diagnóstico determinista completo.
+8. `diagnosticar_operacion`: Explica en lenguaje natural y con citas por qué la bomba regó, se bloqueó o está en espera.
+9. `auditar_calculo_riego`: Realiza la auditoría matemática paso a paso de las ecuaciones `F03`, `F04`, `F05`, `F07`, `F28` y `F29`.
+
+### 3.4. Guardrail Determinista Cuádruple (Ecuación F31 / `validar_propuesta_agente`)
+Antes de que una propuesta de riego sea aceptada, pasa por una función de validación en Python que impone 4 barreras infranqueables:
+1. **Anti-Alucinación Estricta:** La propuesta solo puede citar fragmentos agronómicos realmente devueltos en la búsqueda de esa misma sesión (`ids_citados ⊆ ids_recuperados`). Citas inventadas son rechazadas inmediatamente.
+2. **Acotamiento Físico de Pulso:** La duración debe estar dentro de $[t_{\min}, t_{\max}]$ (ej. entre 5 y 15 segundos).
+3. **Descanso de Infiltración Básica ($\Delta_{\min} \ge 20\text{ min}$):** Respeta la velocidad $I_b = 25\text{ mm/h}$ del suelo franco-arenoso para evitar escorrentía superficial.
+4. **Bloqueo por Confort / Saturación:** Queda terminantemente prohibido regar si la humedad es superior al límite óptimo ($\theta \ge 16.0\%$) o si hay saturación ($\theta \ge 40.0\%$).
+
+### 3.5. Gobernanza Human-In-The-Loop (HITL)
+* **Operación Autónoma:** Si el suelo se aproxima al umbral crítico y los sensores operan normalmente (`calidad == "OK"`), el sistema ejecuta el riego preventivo sin intervención humana.
+* **Operación HITL (Supervisión Humana):** Si se detecta un comportamiento anómalo en el sensor (`SONDA_SOSPECHOSA`) o una alerta térmica extrema (>35 °C), el sistema **retiene la bomba apagada**, genera un `TicketHITL` con la justificación explicada y lo presenta en la interfaz gráfica con botones interactivos `[Aprobar Riego Preventivo]` y `[Rechazar Propuesta]`.
+
+---
+
+## 4. Capa de Mitigación de Hardware Físico (`core/services/hardware.py`)
+
+Aísla y corrige por software las imperfecciones del hardware real de bajo costo:
+
+| Componente Físico | Fenómeno Físico Real | Mitigación Aplicada en Código |
+| :--- | :--- | :--- |
+| **AHT21 + ENS160** (Placa combo I²C) | El calefactor interno del ENS160 (~250 °C) calienta la placa y altera la lectura de temperatura/humedad del AHT21. | `corregir_aht21()` descuenta el offset térmico y recalcula la humedad relativa y el VPD conservando la presión de vapor real $e_a$. |
+| **VEML7700** (Sensor de Luz I²C) | Rango dinámico hasta 120,000 lx. Necesidad de separar día de noche para aplicar bandas térmicas. | `es_dia()` y `estado_temp_pimenton()` conmutan las bandas térmicas entre diurna (18–27 °C) y nocturna (15–18 °C). |
+| **Bomba Mini R385 + Driver L298N** | Retardo mecánico de cebado de tubería ($t_0 \approx 1.5\text{ s}$) y ruido eléctrico en el ADC al conmutar el motor. | `pulsos_con_arranque()` compensa $t_0$ en cada pulso; `lectura_suelo_permitida()` impone una guarda de 10 s sin leer el ADC post-bombeo. |
+| **Sonda Capacitiva Única v1.2** | Imposibilidad de comparar pares espaciales al tener una sola sonda por maceta. | `calidad_sonda_unica()` detecta saltos anómalos (>5% sin riego), lecturas congeladas o divergencias frente al balance teórico FAO-56. |
+
+---
+
+## 5. Estructura del Código Fuente
 
 ```text
 irrigation_system/
-├── config/                     # Parametrización centralizada y umbrales físicos
-│   └── settings.py
-├── core/                       # CAPA 1: Dominio, Fórmulas FAO-56, Hardware y Máquina de Estados
-│   ├── models/                 # Entidades de dominio (ZonaCultivo, Sensor, LecturaSensor, Actuador, EventoRiego)
-│   │   └── agro_formulas.py    # Catálogo matemático puro F01..F34 y D1..D20 (FAO-56, Tetens, Hargreaves)
-│   ├── services/               # Servicios de dominio, monitoreo, etapas, sustrato, filtro y hardware
-│   │   ├── agro_formulas.py    # Reexportación de fórmulas y alias canónicos (es_kpa, PIMENTON)
-│   │   ├── hardware.py         # Mitigación física de sensores y actuadores reales (C01..C26)
-│   │   ├── signal_filter.py    # FiltroKalman1D, DetectorAnomaliasHampel, CompensadorTermico, FiltroEdafolico
-│   │   ├── mlops_worker.py     # Hilo de reentrenamiento periódico en segundo plano (MLOps)
-│   │   ├── monitoreo.py        # Pipeline de ciclo principal, clasificación de rangos y arbitraje Nivel 2 / Nivel 3
-│   │   ├── etapas.py           # Etapas fenológicas y contrato de diagnóstico para el LLM (diagnosticar)
-│   │   ├── sustrato.py         # PerfilSustrato en modo relativo (pre-calibración) o calibrado gravimétricamente
-│   │   ├── analysis_service.py # Analítica histórica de series temporales
-│   │   └── experimental_validator.py # Validador cuasiexperimental (F31, F32, F33)
-│   ├── state_machine/          # Patrón GoF State: ControladorRiego y 8 estados/subestados UML
-│   └── strategies/             # Patrón GoF Strategy: EstrategiaUmbralFijo, EstrategiaPredictiva, EstrategiaManual
-├── intelligence/               # CAPA 2: Inteligencia Predictiva y Cognitiva (RAG + Gemini)
-│   ├── predictor.py            # Motor de regresión sobre series temporales y proyección de agotamiento hídrico
-│   ├── vector_store.py         # Gestor de base vectorial local ChromaDB (conocimiento agronómico)
-│   ├── rag_engine.py           # AgentePredictivoRAG (Construcción de prompt estructurado + auditoría JSON)
-│   └── gemini_agent.py         # Cliente de inferencia cognitiva con Gemini API y fallback heurístico seguro
-├── infrastructure/             # CAPA 3: Persistencia SQLite (WAL), Buffer Local y Comunicación M2M
-│   ├── persistence/            # Patrón GoF Repository (operativa.db + buffer_contingencia.jsonl)
-│   └── communication/          # Cliente MQTT con Watchdog, Contingencia Serial RS-232/USB y M2MBridge
-├── presentation/               # CAPA 4: Interfaz Hombre-Máquina (HMI) en PySide6 + PyQtGraph
-│   └── hmi/                    # Dashboard en tiempo real, login, temas, widgets, override manual y paro de emergencia
-├── simulator/                  # Simulador Virtual de Nodo ESP32 con física de secado e infiltración
-│   └── virtual_esp32.py
-├── tests/                      # Suite de pruebas unitarias, agrometeorológicas y de integración M2M
-│   ├── unit/
-│   └── integration/
-├── main.py                     # Punto de entrada de demostración y simulación integral por consola
-└── run_hmi.py                  # Lanzador directo de la interfaz gráfica HMI en PySide6
+├── config/                         # Configuración centralizada, pines, coordenadas y settings
+├── core/                           # CAPA DE DOMINIO Y CONTROL DETERMINISTA
+│   ├── models/                     # Entidades (ZonaCultivo, Actuador, Sensor, LecturaSensor)
+│   ├── services/                   # Fórmulas FAO-56, hardware.py, signal_filter.py, etapas.py, monitoreo.py
+│   ├── state_machine/              # Máquina de Estados Finita UML (ControladorRiego)
+│   └── strategies/                 # Patrón Strategy (EstrategiaPredictiva, EstrategiaUmbralFija, etc.)
+├── data/
+│   └── manuales_pdf/               # Carpeta para colocar PDFs técnicos y manuales a indexar
+├── infrastructure/                 # CAPA DE PERSISTENCIA Y COMUNICACIÓN
+│   ├── persistence/                # RepositorioOperativo (SQLite WAL) y RepositorioConocimiento
+│   └── communication/              # SerialCommunicationManager (USB/COMx) y M2MBridge
+├── intelligence/                   # CAPA COGNITIVA (RAG AGÉNTICO NIVEL 3)
+│   ├── agent_tools.py              # Arnés de 9 herramientas cerradas para Gemini y el Agente Local
+│   ├── gemini_agent.py             # Agente Google Gemini 2.0 Flash con Function Calling y Guardrails
+│   ├── predictive_agent.py         # Agente Predictivo Local Determinista y Gestor de Tickets HITL
+│   ├── rag_engine.py               # Motor de indexación vectorial (Markdown + PDFs)
+│   ├── storage_adapters.py         # Interfaces desacopladas IVectorStore e IObjectStore (SQLite/Supabase/MinIO)
+│   ├── ingestion/pdf_loader.py     # Pipeline de extracción de PDFs con detección de tablas
+│   └── knowledge_base/             # 8 Documentos Markdown curados (Agronomía, Fórmulas F01-F34, Sensores)
+├── presentation/                   # CAPA DE PRESENTACIÓN (HMI PYSIDE6 + API REST FASTAPI)
+│   ├── api/
+│   │   └── server.py               # API REST de solo lectura (/health, /api/v1/zonas, auditoría, reportes)
+│   └── hmi/
+│       ├── app.py                  # Ventana SCADA coordinadora (menús, timers, sincronización y lanzador)
+│       ├── components/             # Componentes UI reutilizables (login.py, panels.py, widgets.py)
+│       ├── tabs/                   # Pestañas centrales (telemetry_tab.py, cognitive_tab.py, strategies_tab.py)
+│       ├── report_formatter.py     # Generador desacoplado de reportes de 4 etapas y resolución de citas RAG
+│       ├── workers.py              # Workers asíncronos QRunnable en QThreadPool y TelemetriaSignalBridge
+│       └── theme.py                # Paleta industrial minimalista Obsidian Slate (SCADA)
+├── scripts/                        # Utilitarios (calibracion_campo.py, entrenar_modelo.py, exportar_csv.py, probar_sistema_sin_hardware.py)
+├── tests/                          # Suite de pruebas automatizadas (unitarias, integración, RAG, API, HMI y FSM)
+├── run_hmi.bat                     # Acceso directo Windows para lanzar la HMI con el entorno virtual
+└── run_hmi.py                      # Lanzador directo de la interfaz gráfica (Modo Simulado o ESP32 real)
 ```
 
 ---
 
-## Modelo Agrometeorológico y Físico Implementado (`F01`–`F34` / `D1`–`D20`)
+## 6. Interfaz Gráfica HMI (PySide6 + PyQtGraph)
 
-El núcleo del sistema calcula en cada ciclo (15 minutos en operación normal) el estado hídrico del contenedor y la demanda atmosférica bajo cubierta en **Cartagena de Indias ($\phi = 10.3910^\circ\text{N}$)**:
+La HMI sigue una arquitectura SCADA minimalista con **Pestañas Centrales** para garantizar legibilidad operativa y ejecución asíncrona sin bloquear el hilo principal:
 
-1. **Conversión y Validación de Sensores (`F01`, `F02`, `D1`–`D3`)**:
-   - Conversión capacitiva lineal $\text{ADC} \rightarrow \theta\%$ (`adc_a_theta`) y ajuste por regresión gravimétrica (`ajustar_curva_gravimetrica`).
-   - Plausibilidad física dura (`es_valida`) y coherencia espacial o temporal (`coherencia_sondas` / `calidad_sonda_unica`).
-2. **Física del Sustrato en Contenedor (`F03`–`F09`, `D4`–`D7` — Suelo Franco-Arenoso / Sandy Loam, Saxton & Rawls 2006 / FAO-56)**:
-   - **Capacidad de Campo ($\theta_{FC}$)**: $\theta_{FC} = 0.18\ (18.0\%)$ a tensión de estabilización capilar de $-33\text{ kPa}$.
-   - **Punto de Marchitamiento Permanente ($\theta_{WP}$)**: $\theta_{WP} = 0.08\ (8.0\%)$ a tensión letal de $-1500\text{ kPa}$ ($-15\text{ bares}$).
-   - **Profundidad Radicular ($Z_r$) y Agotamiento ($p$)**: $Z_r = 0.20\text{ m}$ (constante geométrica del contenedor) y $p = 0.30$ para Pimentón (*Capsicum annuum*).
-   - **Agua Total Disponible ($\text{TAW}$)**: $\text{TAW} = 1000 \cdot (\theta_{FC} - \theta_{WP}) \cdot Z_r = 20.0\text{ mm}$ (Pimentón).
-   - **Agua Fácilmente Aprovechable ($\text{RAW}$)**: $\text{RAW} = p \cdot \text{TAW} = 6.0\text{ mm}$ (Pimentón).
-   - **Umbral Volumétrico de Riego ($\theta_{\text{umbral}}$)**: $\theta_{\text{umbral}} = 100 \cdot [\theta_{FC} - p \cdot (\theta_{FC} - \theta_{WP})] = 15.0\%$ (Pimentón).
-   - **Velocidad de Infiltración Básica ($I_b$)**: $20\text{–}30\text{ mm/h}$ ($25.0\text{ mm/h}$ nominal en suelo franco-arenoso), dictando pausas de infiltración ($\Delta_{\min} = 20\text{ min}$) para evitar escorrentía superficial.
-   - **Agotamiento Hídrico ($D_r$) e Índice de Agotamiento ($I_A$)**: $D_r = 1000 \cdot (\theta_{FC} - \theta_{\text{actual}}/100) \cdot Z_r$, $I_A = D_r / \text{RAW}$.
-3. **Termodinámica Psicrométrica y Demanda Evaporativa (`F10`–`F20`, `D12`–`D16`)**:
-   - Presión de vapor de saturación de Tetens ($e_s(T)$), presión real ($e_a$) y **Déficit de Presión de Vapor ($\text{VPD} = e_s - e_a\ [\text{kPa}]$)**.
-   - Radiación extraterrestre diaria ($R_a$) para Cartagena, evapotranspiración de referencia por **Hargreaves-Samani con factor de cubierta ($ET_0$)** y evapotranspiración del cultivo ($ET_c = K_c \cdot ET_0$).
-4. **Cinemática de Secado, Dosificación y Fraccionamiento Hidráulico (`F21`–`F29`, `D17`–`D20`)**:
-   - Pendiente empírica de secado ($r\ [\%/\text{h}]$) y tiempo estimado hasta el umbral ($t_{\text{umbral}} = (\theta_{\text{actual}} - \theta_{\text{umbral}}) / r$).
-   - Volumen bruto de reposición ($V_{\text{bruto}} = (D_r \cdot A_{\text{maceta}} / \eta) \cdot 1000\ [\text{mL}]$) y fraccionamiento en pulsos acotados a $[t_{\min}, t_{\max}]$ respetando el intervalo de infiltración $\Delta_{\min}$.
-5. **Métricas Cuasiexperimentales (`F31`–`F33`)**:
-   - Indicador de estabilidad en banda óptima ($I_{\text{estabilidad}}$), horas acumuladas de estrés hídrico ($H_{\text{estres}}$) y porcentaje de ahorro hídrico ($\text{Ahorro}_{\%}$).
+* **Pestaña 1 (`1. Telemetría en Vivo`):**  
+  Curvas dinámicas en tiempo real con `PyQtGraph` (autoajuste por serie y selector de ventana temporal) para Humedad del Suelo (cruda vs filtrada), Temperatura, Humedad Relativa, VPD y Luminosidad incidente, sincronizadas con las tarjetas KPI de estado.
+* **Pestaña 2 (`2. Auditoría Cognitiva RAG`):**  
+  - **Tarjeta Interactiva HITL:** Se muestra cuando una anomalía o riesgo crítico requiere confirmación humana, con botones `Aprobar Orden de Riego` y `Rechazar Propuesta`.
+  - **Consulta Libre y Citas Trazables:** Permite escribir preguntas operativas o agronómicas al asistente y consultar evidencia verificable con fuentes reales de la base de conocimiento (`fragmentos_detalle`).
+  - **Prescripción y Auditoría Matemática:** Acciones dedicadas para responder *"¿Cuándo y cuánto regar?"* y desglosar en texto legible las ecuaciones FAO-56 (`F03`, `F04`, `F05`, `F07`, `F28`, `F29`) y Saxton & Rawls (2006).
+* **Pestaña 3 (`3. Estrategias y Fórmulas`):**  
+  Explica el flujo operativo de los 3 niveles, las reglas de decisión de cada estrategia y las ecuaciones físicas aplicadas en tiempo real.
 
 ---
 
-## Capa de Mitigación de Hardware Real (`core/services/hardware.py`)
+## 7. Instalación y Puesta en Marcha
 
-El módulo `core/services/hardware.py` aísla y corrige las imperfecciones físicas de los componentes reales de bajo costo antes de que los datos entren a las ecuaciones FAO-56:
-
-| Componente Físico | Problema Físico Real | Mitigación en `core/services/hardware.py` |
-| :--- | :--- | :--- |
-| **AHT21 + ENS160** (Temp/HR en PCB combinada) | El calefactor interno del sensor de gas ENS160 (~200–300 °C) calienta la placa y eleva artificialmente la temperatura leída por el AHT21 ($\Delta T_{\text{placa}}$), reduciendo la humedad relativa aparente. | `estimar_offset_t()` y `corregir_aht21()` restan el offset térmico y recalculan la humedad relativa real conservando la presión parcial de vapor $e_a$ mediante Tetens (`C01`–`C03`). |
-| **VEML7700** (Luxómetro I²C) | Rango dinámico real hasta `120000.0 lx` (no se satura en `65535 lx` como el BH1750) y necesidad de distinguir lecturas nocturnas (`0 lx` reales vs fallo de bus). | `LUX_MAX_VEML = 120000.0`, `es_dia()` y `luz_valida()` validan lecturas diurnas y nocturnas sin falsas alarmas (`C09`–`C12`). |
-| **Pimentón (*Capsicum annuum*)** | Sensibilidad térmica diferencial entre el día (óptimo 21–28 °C, caída floral >32 °C) y la noche (óptimo 16–20 °C). | `TEMP_PIMENTON` y `estado_temp_pimenton()` evalúan la temperatura según el régimen solar diurno/nocturno (`C05`–`C08`). |
-| **Bomba Mini R385 + Driver L298N** | Caída de voltaje de ~2 V en el puente H bipolar L298N, retardo muerto de cebado de tubería ($t_0 \approx 1.0\text{ s}$) y ruido electromagnético en el ADC del ESP32 al conmutar la bomba. | `ajustar_bomba()`, `pulsos_con_arranque()`, `volumen_pulso_ml()`, `lectura_suelo_permitida()` (guarda de 10 s post-bombeo) y `mediana_muestras_adc()` (`C13`–`C20`). |
-| **Sonda Capacitiva Única por Maceta** | Con una sola sonda por maceta no existe par espacial simultáneo ($\theta_A, \theta_B$) para comparar coherencia instantánea. | `calidad_sonda_unica()` evalúa plausibilidad de rango y coherencia temporal contra la lectura previa ($\|\theta_{\text{actual}} - \theta_{\text{previa}}\| \le 8\%$) (`C21`). |
-
----
-
-## Filtrado Digital Edafológico y MLOps (`signal_filter.py` y `mlops_worker.py`)
-
-- **Pipeline de Filtrado en Cascada (`FiltroEdafolico`)**:
-  1. **Detector de Anomalías de Hampel (`DetectorAnomaliasHampel`)**: Filtra picos electromagnéticos transitorios (outliers) usando la desviación absoluta mediana (MAD).
-  2. **Filtro de Kalman 1D (`FiltroKalman1D`)**: Suaviza el ruido blanco de cuantización del ADC del ESP32.
-  3. **Compensador Térmico (`CompensadorTermico`)**: Corrige la deriva dieléctrica de la sonda capacitiva respecto a la temperatura de referencia (25 °C).
-- **Trabajador MLOps en Segundo Plano (`MLOpsWorker`)**:
-  - Hilo demonio que recalibra periódicamente el modelo de secado edáfico e indexa resúmenes estadísticos en ChromaDB sin bloquear el lazo de control M2M.
-
----
-
-## Glosario de Variables y Abreviaturas del Código
-
-| Variable / Propiedad | Unidad | Significado Técnico y Práctico |
-| :--- | :---: | :--- |
-| `theta_fc` / `theta_fc_pct` | fracción / `%` | **Capacidad de Campo ($\theta_{FC} = 0.18$ / $18.0\%$ en Franco-Arenoso a $-33\text{ kPa}$)**: Humedad volumétrica estabilizada tras el drenaje gravitacional. |
-| `theta_wp` / `theta_wp_pct` | fracción / `%` | **Punto de Marchitez Permanente ($\theta_{WP} = 0.08$ / $8.0\%$ en Franco-Arenoso a $-1500\text{ kPa}$)**: Límite inferior inaccesible para la raíz. |
-| `ib_mm_h` | $\text{mm/h}$ | **Velocidad de Infiltración Básica ($I_b = 20\text{–}30\text{ mm/h}$)**: Límite físico de absorción del suelo franco-arenoso que regula las pausas entre pulsos. |
-| `zr_m` / `profundidad_radicular_zr_m` | $\text{m}$ | **Profundidad Radicular ($Z_r$)**: Profundidad efectiva de las raíces ($0.20\text{ m}$ en Pimentón/Ají, $0.15\text{ m}$ en Albahaca). |
-| `p` | adim. ($0$–$1$) | **Fracción de Agotamiento Permisible**: Porcentaje del agua disponible que puede consumirse antes de regar sin causar estrés ($0.30$ en Pimentón, $0.25$ en Albahaca). |
-| `taw_mm` | $\text{mm}$ | **Total Available Water ($\text{TAW}$)**: Lámina total de agua útil almacenada entre $\theta_{FC}$ y $\theta_{WP}$. |
-| `raw_mm` | $\text{mm}$ | **Readily Available Water ($\text{RAW}$)**: Lámina de agua fácilmente extraíble antes de llegar al umbral de riego ($\text{RAW} = p \cdot \text{TAW}$). |
-| `theta_umbral_pct` | `%` | **Umbral Volumétrico de Riego ($\theta_{\text{umbral}}$)**: Porcentaje exacto de humedad donde el Nivel 2 dispara el riego. |
-| `dr_mm(theta_pct)` | $\text{mm}$ | **Root Zone Depletion ($D_r$)**: Déficit hídrico acumulado respecto a la capacidad de contenedor. |
-| `ia(theta_pct)` | adim. | **Índice de Agotamiento ($I_A = D_r / \text{RAW}$)**: Qué tan cerca está el sustrato del umbral ($I_A \ge 1.0$ exige riego). |
-| `vpd_kpa` | $\text{kPa}$ | **Vapor Pressure Deficit ($\text{VPD}$)**: Poder desecante del aire sobre las hojas. |
-| `et0_mm_d` / `etc_mm_d` | $\text{mm/día}$ | **Evapotranspiración de Referencia ($ET_0$) y del Cultivo ($ET_c = K_c \cdot ET_0$)**. |
-| `r_pct_h` | `%/h` | **Tasa Empírica de Secado ($r$)**: Velocidad real a la que cae la humedad del sustrato por hora. |
-| `volumen_ml(dr_mm)` | $\text{mL}$ | **Volumen Bruto de Reposición ($V_{\text{bruto}}$)**: Mililitros totales a bombear considerando el área de la maceta y la eficiencia $\eta$. |
-| `pulsos_s(volumen_ml)` | `list[float]` | **Tren de Pulsos Hidráulicos**: Lista de duraciones en segundos ($[t_1, t_2, \dots]$) divididas para evitar escorrentía. |
-
----
-
-## Instalación y Puesta en Marcha
-
-### 1. Crear entorno virtual e instalar dependencias
+### 7.1. Requisitos Previos y Entorno Virtual
+Se recomienda Python 3.10 o superior (verificado con Python 3.12 en Windows/Linux):
 
 ```powershell
+# 1. Crear y activar el entorno virtual
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+
+# 2. Instalar dependencias
 pip install -r requirements.txt
 ```
 
-### 2. Ejecutar la Suite Completa de Pruebas Automatizadas
-
-El proyecto cuenta con pruebas unitarias y de integración que verifican modelos de dominio, fórmulas FAO-56 (`F01`–`F34`), mitigaciones de hardware (`C01`–`C26`), filtrado digital (Kalman + Hampel), inferencia con Gemini, MLOps, máquina de estados, estrategias, persistencia SQLite y puente M2M:
-
-```powershell
-pytest -v
-```
-
-### 3. Ejecutar la Simulación Integral por Consola (`main.py`)
+### 7.2. Ejecutar la Suite de Pruebas Automatizadas (87 Tests)
+Verifica que todos los modelos de dominio, fórmulas agrometeorológicas, mitigaciones de hardware, agentes RAG, guardrails, API REST y la interfaz gráfica pasen al 100%:
 
 ```powershell
-python main.py
+# En entornos headless/CI usar $env:QT_QPA_PLATFORM='offscreen'
+.\.venv\Scripts\pytest.exe -q
+# Resultado esperado: 87 passed
 ```
 
-### 4. Lanzar la Interfaz Gráfica HMI en PySide6 (`run_hmi.py`)
+Para validar rápidamente el ciclo completo sin interfaz gráfica ni hardware físico:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/probar_sistema_sin_hardware.py
+```
+
+### 7.3. Modo 1: Lanzar con Simulador de Campo Virtual (Sin Hardware Físico)
+Inicia la interfaz gráfica simulando dinámicamente el secado del suelo franco-arenoso, fluctuación solar y respuesta de la bomba:
 
 ```powershell
 python run_hmi.py
 ```
+*(Credenciales de demostración: Usuario: `admin` | Contraseña: `riego2026`)*
 
----
+### 7.4. Modo 2: Lanzar con Hardware Real (ESP32 Físico Conectado por USB)
+Cuando el ESP32 esté conectado a la computadora mediante cable USB:
 
-## Características de la HMI (`presentation/hmi/`)
-
-- **Autenticación de Operador**: Ventana de inicio de sesión con validación de credenciales antes de acceder al panel de control (Credenciales por defecto de demostración: Usuario `admin` / Contraseña `riego2026`).
-- **Visualización Multivariable en Tiempo Real**: Gráficas dinámicas con `PyQtGraph` para Humedad del Suelo (cruda vs filtrada por Kalman/Hampel), Temperatura, Humedad Relativa, VPD y Luminosidad.
-- **Control Operativo y Seguridad Industrial**:
-  - Conmutación en caliente entre estrategias (`EstrategiaPredictiva`, `EstrategiaUmbralFijo`, `EstrategiaManual`).
-  - Disparo de **Riego Manual** con selector de duración acotado por hardware.
-  - Botón de **Paro de Emergencia (E-Stop)** con corte físico inmediato de actuadores y bloqueo de seguridad.
-- **Auditoría Cognitiva (RAG + Gemini)**: Panel dedicado que muestra la justificación agronómica generada por el agente de Nivel 3 y el dictamen del validador determinista de Nivel 2.
+```powershell
+# Especifica el puerto COM asignado en Windows (ej. COM3, COM4)
+python run_hmi.py --port COM3
+```
+El sistema abrirá el puerto a 115,200 baudios, comenzará a recibir las lecturas de los sensores físicos, ejecutará las correcciones de `hardware.py`, evaluará el ciclo agrometeorológico y enviará las órdenes de activación de riego a la bomba a través del driver L298N.

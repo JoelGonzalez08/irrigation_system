@@ -64,7 +64,12 @@ class AppSettings(BaseSettings):
     CALIB_R_SECO_RS: float = Field(default=3200.0, description="Lectura ADC cruda en aire seco (Rs)")
     CALIB_R_AGUA_RH: float = Field(default=1350.0, description="Lectura ADC cruda en agua/saturación (Rh)")
 
-    # Agente Predictivo RAG e Inteligencia
+    # Mitigaciones físicas de hardware real (core/services/hardware.py)
+    HARDWARE_OFFSET_T: float = Field(default=2.0, description="Offset de autocalentamiento AHT21 frente a ENS160 (°C)")
+    HARDWARE_T0_CEBADO_S: float = Field(default=1.5, description="Tiempo muerto de cebado/arranque bomba R385 (s)")
+    HARDWARE_ADC_GUARD_SECONDS: float = Field(default=10.0, description="Guarda post-bombeo sin lecturas ADC (s)")
+
+    # Agente Predictivo RAG, Gobernanza (FinOps / HITL) y Almacenamiento Desacoplado
     RAG_TIMEOUT_SECONDS: float = Field(
         default=4.0,
         description="Tiempo máximo de espera del agente predictivo antes del fallback seguro"
@@ -76,7 +81,30 @@ class AppSettings(BaseSettings):
     RAG_TOP_K: int = 4
     LLM_API_KEY: Optional[str] = None
     GEMINI_API_KEY: Optional[str] = None
-    LLM_MODEL: str = "gemini-1.5-flash"
+    LLM_MODEL: str = "gemini-2.0-flash"
+    NIVEL3_COOLDOWN_MINUTES: float = Field(
+        default=30.0,
+        description="Tiempo mínimo de enfriamiento (FinOps) entre invocaciones autónomas del Nivel 3"
+    )
+    HITL_EXPIRATION_MINUTES: float = Field(
+        default=10.0,
+        description="Tiempo de expiración de tickets Human-In-The-Loop en la interfaz HMI"
+    )
+
+    # Adaptadores de Almacenamiento Vectorial y de Objetos (Local SQLite/FS vs Cloud Supabase/MinIO)
+    STORAGE_MODE: str = Field(default="local", description="local | cloud")
+    PDF_MANUALS_DIR: str = Field(
+        default="data/manuales_pdf",
+        description="Directorio local para ingesta automática de manuales PDF (FAO-56, USDA, fichas)"
+    )
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_KEY: Optional[str] = None
+    SUPABASE_VECTOR_TABLE: str = "rag_embeddings"
+    MINIO_ENDPOINT: Optional[str] = None
+    MINIO_ACCESS_KEY: Optional[str] = None
+    MINIO_SECRET_KEY: Optional[str] = None
+    MINIO_BUCKET_NAME: str = "irrigation-knowledge"
+    MINIO_SECURE: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

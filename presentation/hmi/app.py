@@ -1,17 +1,17 @@
 """Panel HMI en PySide6 y PyQtGraph para supervisión y control del cultivo en tiempo real.
 
-La capa visual consume el estado existente del controlador y la telemetría recibida;
-no modifica las reglas de decisión, la persistencia ni la comunicación.
+Actúa como coordinador ligero de la estación SCADA, delegando pestañas centrales,
+paneles laterales/bitácora y formateo de reportes en módulos independientes.
 """
 
-import html
+from __future__ import annotations
+
 import math
 import os
 import sys
 import time
-from collections import deque
 from datetime import datetime, timezone
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 _raiz_proyecto = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 if _raiz_proyecto not in sys.path:
@@ -29,12 +29,44 @@ from core.strategies import (
 from infrastructure.persistence import RepositorioOperativo
 
 try:
+    from .components import (
+        Banner,
+        BitacoraPanelWidget,
+        ControlPanelWidget,
+        KpiTile,
+        MetricCard,
+        StatusBadge,
+        Toast,
+    )
+    from .tabs import (
+        CognitiveAuditTabWidget,
+        GAP_GRAFICA_S,
+        MAX_PUNTOS_GRAFICA,
+        SERIES,
+        StrategiesTabWidget,
+        TelemetryTabWidget,
+    )
     from .theme import COLORS, construir_estilo
-    from .widgets import Banner, KpiTile, MetricCard, StatusBadge, Toast
     from .workers import TelemetriaSignalBridge
 except ImportError:
+    from presentation.hmi.components import (
+        Banner,
+        BitacoraPanelWidget,
+        ControlPanelWidget,
+        KpiTile,
+        MetricCard,
+        StatusBadge,
+        Toast,
+    )
+    from presentation.hmi.tabs import (
+        CognitiveAuditTabWidget,
+        GAP_GRAFICA_S,
+        MAX_PUNTOS_GRAFICA,
+        SERIES,
+        StrategiesTabWidget,
+        TelemetryTabWidget,
+    )
     from presentation.hmi.theme import COLORS, construir_estilo
-    from presentation.hmi.widgets import Banner, KpiTile, MetricCard, StatusBadge, Toast
     from presentation.hmi.workers import TelemetriaSignalBridge
 
 pg.setConfigOption("background", COLORS["surface"])
@@ -44,31 +76,8 @@ pg.setConfigOption("antialias", True)
 ORG_NAME = "RiegoPredictivo"
 APP_NAME_HMI = "HMI-Dashboard"
 
-MAX_PUNTOS_GRAFICA = 1200
 UMBRAL_TELEMETRIA_ESTABLE_S = 8.0
 UMBRAL_TELEMETRIA_OBSOLETA_S = 20.0
-GAP_GRAFICA_S = 60.0
-
-SERIES = {
-    "humedad_suelo": {
-        "etiqueta": "Humedad del suelo",
-        "unidad": "%",
-        "color": COLORS["blue"],
-        "rango": (0.0, 100.0),
-    },
-    "temperatura": {
-        "etiqueta": "Temperatura",
-        "unidad": "°C",
-        "color": COLORS["peach"],
-        "rango": None,
-    },
-    "humedad_ambiente": {
-        "etiqueta": "Humedad ambiente",
-        "unidad": "%",
-        "color": COLORS["teal"],
-        "rango": (0.0, 100.0),
-    },
-}
 
 ETIQUETAS_FSM = {
     "INICIALIZANDO": "INICIALIZANDO",
@@ -83,38 +92,27 @@ ETIQUETAS_FSM = {
     "APAGADO": "APAGADO",
 }
 
-NIVELES_LOG = {
-    "info": COLORS["subtext"],
-    "ok": COLORS["green"],
-    "warn": COLORS["yellow"],
-    "error": COLORS["red"],
-    "critical": COLORS["red"],
-}
-
 
 class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
-    """Ventana principal del dashboard de monitoreo y control ciberfísico."""
+    """Ventana principal coordinadora del dashboard de monitoreo y control ciberfísico."""
 
     def __init__(
         self,
         controlador: ControladorRiego,
         bridge_senales: Optional[TelemetriaSignalBridge] = None,
         repositorio: Optional[RepositorioOperativo] = None,
+        agente_rag: Optional[object] = None,
     ):
         super().__init__()
         self.controlador = controlador
         self.bridge = bridge_senales or TelemetriaSignalBridge(controlador)
         self.repositorio = repositorio
         self.zona = controlador.zona
+        self.agente_rag = agente_rag
 
+        self._temperatura_actual: float = 28.0
+        self._humedad_ambiente_actual: float = 65.0
         self._settings = QtCore.QSettings(ORG_NAME, APP_NAME_HMI)
-        self._serie_actual = "humedad_suelo"
-        self._ventana_segundos = 300
-        self._pausa_grafica = False
-        self._series: Dict[str, Deque[Tuple[float, float]]] = {
-            clave: deque(maxlen=MAX_PUNTOS_GRAFICA) for clave in SERIES
-        }
-        self._puntos_visibles: List[Tuple[float, float]] = []
         self._ultima_telemetria_mono: Optional[float] = None
         self._ultima_telemetria_dt: Optional[datetime] = None
         self._nivel_conexion = ""
@@ -124,12 +122,13 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._max_sesion: Optional[float] = None
         self._banner_clave = ""
         self._banner_ack = ""
-        self._log_entries: List[dict] = []
         self._estado_cache: dict = {}
+        self._eventos_sesion: List[dict] = []
+        self._ultimo_riego_sesion_dt: Optional[datetime] = None
 
         self.setWindowTitle(f"Sistema IoT de Riego Predictivo - {self.zona.nombre_zona}")
-        self.setMinimumSize(1100, 700)
-        self.resize(1280, 820)
+        self.setMinimumSize(1180, 720)
+        self.resize(1360, 840)
         self._restaurar_geometria()
 
         self.setStyleSheet(construir_estilo())
@@ -145,18 +144,47 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._actualizar_banner()
         self._actualizar_kpis()
         self._refrescar_grafica()
+
+        if self.controlador and hasattr(self.controlador, "estrategia_activa"):
+            est = self.controlador.estrategia_activa
+            if hasattr(est, "agente_predictivo") and est.agente_predictivo is not None:
+                self.agente_rag = est.agente_predictivo
+                self.tab_cognitiva.ejecutar_flujo_completo(registrar_log=False)
+
         self._log_mensaje("Panel HMI inicializado.", "SISTEMA")
-        self._log_mensaje(
-            f"Zona {self.zona.zona_id} · {self.zona.nombre_zona}",
-            "SISTEMA",
-        )
+        self._log_mensaje(f"Zona {self.zona.zona_id} · {self.zona.nombre_zona}", "SISTEMA")
+
+    # --- Propiedades puente de compatibilidad con pruebas y herramientas ---
+    @property
+    def _puntos_visibles(self):
+        return self.tab_telemetria._puntos_visibles
+
+    @property
+    def _serie_actual(self) -> str:
+        return self.tab_telemetria._serie_actual
+
+    @property
+    def _ventana_segundos(self) -> int:
+        return self.tab_telemetria._ventana_segundos
+
+    @property
+    def _series(self):
+        return self.tab_telemetria._series
+
+    @property
+    def _ticket_hitl_activo_id(self) -> Optional[str]:
+        return self.tab_cognitiva._ticket_hitl_activo_id
+
+    @_ticket_hitl_activo_id.setter
+    def _ticket_hitl_activo_id(self, value: Optional[str]):
+        self.tab_cognitiva._ticket_hitl_activo_id = value
 
     def _construir_interfaz(self):
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
         raiz = QtWidgets.QVBoxLayout(central)
-        raiz.setContentsMargins(16, 14, 16, 12)
-        raiz.setSpacing(10)
+        raiz.setContentsMargins(14, 10, 14, 8)
+        raiz.setSpacing(8)
 
         raiz.addLayout(self._construir_barra_superior())
 
@@ -167,26 +195,67 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         raiz.addLayout(self._construir_kpis())
 
         cuerpo = QtWidgets.QHBoxLayout()
-        cuerpo.setSpacing(12)
-        cuerpo.addWidget(self._construir_columna_metricas(), 1)
-        cuerpo.addWidget(self._construir_panel_grafica(), 3)
-        cuerpo.addWidget(self._construir_panel_control(), 1)
+        cuerpo.setSpacing(10)
+        col_metricas = self._construir_columna_metricas()
+        col_metricas.setMinimumWidth(205)
+        col_metricas.setMaximumWidth(230)
+        cuerpo.addWidget(col_metricas, 0)
+        cuerpo.addWidget(self._construir_tabs_centrales(), 1)
+
+        self.panel_control = ControlPanelWidget(self.zona)
+        self.panel_control.setMinimumWidth(215)
+        self.panel_control.setMaximumWidth(245)
+        cuerpo.addWidget(self.panel_control, 0)
         raiz.addLayout(cuerpo, 1)
 
-        raiz.addWidget(self._construir_bitacora())
+        self.panel_bitacora = BitacoraPanelWidget()
+        raiz.addWidget(self.panel_bitacora)
 
+        self._enlazar_aliases_widgets()
         self.toast = Toast(self)
+
+    def _enlazar_aliases_widgets(self):
+        """Expone referencias directas a controles internos para mantener API pública estable."""
+        self.plot_widget = self.tab_telemetria.plot_widget
+        self.combo_series = self.tab_telemetria.combo_series
+        self.combo_ventana = self.tab_telemetria.combo_ventana
+        self.lbl_ultimo_dato = self.tab_telemetria.lbl_ultimo_dato
+
+        self.txt_pregunta_rag = self.tab_cognitiva.txt_pregunta_rag
+        self.txt_respuesta_rag = self.tab_cognitiva.txt_respuesta_rag
+        self.lbl_agente_estado_badge = self.tab_cognitiva.lbl_agente_estado_badge
+        self.lbl_agente_hallazgos_badge = self.tab_cognitiva.lbl_agente_hallazgos_badge
+        self.lbl_agente_citas_badge = self.tab_cognitiva.lbl_agente_citas_badge
+        self.card_hitl = self.tab_cognitiva.card_hitl
+        self.lbl_hitl_detalle = self.tab_cognitiva.lbl_hitl_detalle
+        self.spin_sim_humedad = self.tab_cognitiva.spin_sim_humedad
+        self.spin_sim_temp = self.tab_cognitiva.spin_sim_temp
+        self.spin_sim_hr = self.tab_cognitiva.spin_sim_hr
+
+        self.btn_toggle_modo = self.panel_control.btn_toggle_modo
+        self.combo_estrategia = self.panel_control.combo_estrategia
+        self.spin_duracion_manual = self.panel_control.spin_duracion_manual
+        self.btn_regar_manual = self.panel_control.btn_regar_manual
+        self.btn_detener_riego = self.panel_control.btn_detener_riego
+        self.btn_emergencia = self.panel_control.btn_emergencia
+        self.btn_reset_emergencia = self.panel_control.btn_reset_emergencia
+
+        self.grupo_log = self.panel_bitacora
+        self.combo_filtro_log = self.panel_bitacora.combo_filtro_log
+        self.chk_autoscroll = self.panel_bitacora.chk_autoscroll
+        self.txt_log = self.panel_bitacora.txt_log
 
     def _construir_barra_superior(self) -> QtWidgets.QHBoxLayout:
         barra = QtWidgets.QHBoxLayout()
+        barra.setContentsMargins(0, 0, 0, 0)
         barra.setSpacing(10)
 
         bloque_titulo = QtWidgets.QVBoxLayout()
-        bloque_titulo.setSpacing(1)
-        self.lbl_titulo = QtWidgets.QLabel(f"🌱 {self.zona.especie}")
+        bloque_titulo.setSpacing(2)
+        self.lbl_titulo = QtWidgets.QLabel(f"SISTEMA CIBERFÍSICO DE RIEGO · {self.zona.especie.upper()}")
         self.lbl_titulo.setObjectName("tituloApp")
         self.lbl_subtitulo = QtWidgets.QLabel(
-            f"{self.zona.nombre_zona} · Zona {self.zona.zona_id} · {self.zona.etapa_fenologica}"
+            f"Estación: {self.zona.nombre_zona}  ·  Zona ID: {self.zona.zona_id}  ·  Fase Fenológica: {self.zona.etapa_fenologica.upper()}"
         )
         self.lbl_subtitulo.setObjectName("subtituloApp")
         bloque_titulo.addWidget(self.lbl_titulo)
@@ -200,27 +269,18 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.lbl_estado_fsm = StatusBadge("FSM · INICIALIZANDO", "neutral")
         self.lbl_conexion = StatusBadge("SIN DATOS", "offline")
 
-        barra.addWidget(self.lbl_modo_badge)
-        barra.addWidget(self.lbl_estrategia_badge)
-        barra.addWidget(self.lbl_estado_fsm)
-        barra.addWidget(self.lbl_conexion)
+        for badge in (self.lbl_modo_badge, self.lbl_estrategia_badge, self.lbl_estado_fsm, self.lbl_conexion):
+            barra.addWidget(badge)
         return barra
 
     def _construir_kpis(self) -> QtWidgets.QHBoxLayout:
         franja = QtWidgets.QHBoxLayout()
         franja.setSpacing(8)
-
         self.kpi_riegos = KpiTile("Riegos hoy", "—", "sin registros")
         self.kpi_volumen = KpiTile("Volumen hoy", "—", "consumo acumulado")
         self.kpi_ultimo = KpiTile("Último riego", "—", "sin registros")
         self.kpi_estabilidad = KpiTile("Estabilidad de sesión", "—", "muestras en banda")
-
-        for tile in (
-            self.kpi_riegos,
-            self.kpi_volumen,
-            self.kpi_ultimo,
-            self.kpi_estabilidad,
-        ):
+        for tile in (self.kpi_riegos, self.kpi_volumen, self.kpi_ultimo, self.kpi_estabilidad):
             franja.addWidget(tile, 1)
         return franja
 
@@ -245,304 +305,49 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.card_hum_amb = MetricCard("HUMEDAD AMBIENTE", "-- %", COLORS["teal"])
         self.card_bomba = MetricCard("ESTADO DE BOMBA", "APAGADA", COLORS["overlay"])
 
-        for tarjeta in (
-            self.card_humedad,
-            self.card_temperatura,
-            self.card_hum_amb,
-            self.card_bomba,
-        ):
+        for tarjeta in (self.card_humedad, self.card_temperatura, self.card_hum_amb, self.card_bomba):
             layout.addWidget(tarjeta)
         layout.addStretch(1)
         scroll.setWidget(contenedor)
         return scroll
 
-    def _construir_panel_grafica(self) -> QtWidgets.QGroupBox:
-        grupo = QtWidgets.QGroupBox("Dinámica ambiental en tiempo real")
-        layout = QtWidgets.QVBoxLayout(grupo)
-        layout.setContentsMargins(10, 10, 10, 8)
-        layout.setSpacing(6)
+    def _construir_tabs_centrales(self) -> QtWidgets.QTabWidget:
+        self.tabs_centrales = QtWidgets.QTabWidget()
+        self.tabs_centrales.setDocumentMode(False)
+        self.tabs_centrales.setUsesScrollButtons(False)
 
-        barra = QtWidgets.QHBoxLayout()
-        barra.setSpacing(6)
-
-        barra.addWidget(QtWidgets.QLabel("Serie"))
-        self.combo_series = QtWidgets.QComboBox()
-        self.combo_series.setToolTip("Variable mostrada en la gráfica")
-        for clave, config in SERIES.items():
-            self.combo_series.addItem(config["etiqueta"], clave)
-        barra.addWidget(self.combo_series)
-
-        barra.addSpacing(6)
-        barra.addWidget(QtWidgets.QLabel("Ventana"))
-        self.combo_ventana = QtWidgets.QComboBox()
-        self.combo_ventana.setToolTip("Rango temporal visible")
-        self.combo_ventana.addItem("1 min", 60)
-        self.combo_ventana.addItem("5 min", 300)
-        self.combo_ventana.addItem("15 min", 900)
-        barra.addWidget(self.combo_ventana)
-
-        barra.addStretch(1)
-
-        self.btn_pausa = QtWidgets.QPushButton("Pausar")
-        self.btn_pausa.setObjectName("btnGhost")
-        self.btn_pausa.setCheckable(True)
-        self.btn_pausa.setToolTip("Pausar o reanudar la actualización visual")
-        barra.addWidget(self.btn_pausa)
-
-        self.btn_limpiar_grafica = QtWidgets.QPushButton("Limpiar")
-        self.btn_limpiar_grafica.setObjectName("btnGhost")
-        self.btn_limpiar_grafica.setToolTip("Vaciar las series de la sesión")
-        barra.addWidget(self.btn_limpiar_grafica)
-
-        self.btn_png = QtWidgets.QPushButton("PNG")
-        self.btn_png.setObjectName("btnGhost")
-        self.btn_png.setToolTip("Exportar la gráfica como imagen")
-        barra.addWidget(self.btn_png)
-
-        self.btn_csv = QtWidgets.QPushButton("CSV")
-        self.btn_csv.setObjectName("btnGhost")
-        self.btn_csv.setToolTip("Exportar la serie actual a CSV")
-        barra.addWidget(self.btn_csv)
-
-        layout.addLayout(barra)
-
-        self.plot_widget = pg.PlotWidget(
-            axisItems={"bottom": pg.DateAxisItem(orientation="bottom")}
+        self.tab_telemetria = TelemetryTabWidget(self.zona)
+        self.tab_cognitiva = CognitiveAuditTabWidget(
+            zona=self.zona,
+            estado_vivo_fn=self._obtener_estado_vivo_cognitivo,
+            obtener_agente_fn=self._obtener_o_crear_agente_rag,
+            inyectar_simulacion_fn=self._inyectar_simulacion,
+            ejecutar_actuador_hitl_fn=self._ejecutar_pulso_hitl,
+            cambiar_a_tab_fn=lambda: self.tabs_centrales.setCurrentIndex(1),
+            notificar_fn=self._mostrar_toast,
+            log_fn=self._log_mensaje,
         )
-        self.plot_widget.setLabel("left", "Humedad del suelo (%)")
-        self.plot_widget.setLabel("bottom", "Hora local")
-        self.plot_widget.showGrid(x=True, y=True, alpha=0.22)
-        self.plot_widget.setMouseEnabled(x=True, y=False)
-        self.plot_widget.viewport().setMouseTracking(True)
-        self.plot_widget.viewport().installEventFilter(self)
+        self.tab_estrategias = StrategiesTabWidget(self.zona)
 
-        self.curva = self.plot_widget.plot(
-            pen=pg.mkPen(color=SERIES["humedad_suelo"]["color"], width=2.4)
-        )
-
-        self.region_optima = pg.LinearRegionItem(
-            values=(self.zona.h_min, self.zona.h_max),
-            orientation="horizontal",
-            movable=False,
-            brush=pg.mkBrush(166, 227, 161, 28),
-            pen=pg.mkPen(color=(166, 227, 161, 70), width=1),
-        )
-        self.region_optima.setZValue(-10)
-        self.plot_widget.addItem(self.region_optima)
-
-        self.linea_hc = pg.InfiniteLine(
-            pos=self.zona.hc,
-            angle=0,
-            movable=False,
-            pen=pg.mkPen(color=COLORS["red"], width=1.4, style=QtCore.Qt.DashLine),
-            label="Hc",
-            labelOpts={"position": 0.06, "color": COLORS["red"]},
-        )
-        self.linea_hmin = pg.InfiniteLine(
-            pos=self.zona.h_min,
-            angle=0,
-            movable=False,
-            pen=pg.mkPen(color=COLORS["green"], width=1.0, style=QtCore.Qt.DotLine),
-            label="Hmin",
-            labelOpts={"position": 0.06, "color": COLORS["green"]},
-        )
-        self.linea_hmax = pg.InfiniteLine(
-            pos=self.zona.h_max,
-            angle=0,
-            movable=False,
-            pen=pg.mkPen(color=COLORS["green"], width=1.0, style=QtCore.Qt.DotLine),
-            label="Hmax",
-            labelOpts={"position": 0.06, "color": COLORS["green"]},
-        )
-        for linea in (self.linea_hc, self.linea_hmin, self.linea_hmax):
-            self.plot_widget.addItem(linea)
-
-        self.cursor_texto = pg.TextItem(
-            anchor=(0, 1),
-            color=COLORS["text"],
-            fill=pg.mkBrush(17, 17, 27, 235),
-            border=pg.mkPen(COLORS["surface2"]),
-        )
-        self.cursor_texto.setZValue(100)
-        self.plot_widget.addItem(self.cursor_texto)
-        self.cursor_texto.hide()
-
-        self.plot_widget.scene().sigMouseMoved.connect(self._on_mouse_moved)
-        layout.addWidget(self.plot_widget, 1)
-
-        self.lbl_ultimo_dato = QtWidgets.QLabel("Último dato: —")
-        self.lbl_ultimo_dato.setObjectName("cardStats")
-        layout.addWidget(self.lbl_ultimo_dato)
-        return grupo
-
-    def _construir_panel_control(self) -> QtWidgets.QGroupBox:
-        grupo = QtWidgets.QGroupBox("Operación y mando")
-        grupo.setMinimumWidth(260)
-        layout = QtWidgets.QVBoxLayout(grupo)
-        layout.setContentsMargins(9, 8, 9, 9)
-        layout.setSpacing(6)
-
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
-        scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-            "QScrollArea > QWidget > QWidget { background: transparent; }"
-        )
-
-        contenido = QtWidgets.QWidget()
-        controles = QtWidgets.QVBoxLayout(contenido)
-        controles.setContentsMargins(0, 0, 0, 0)
-        controles.setSpacing(4)
-
-        self.btn_toggle_modo = QtWidgets.QPushButton("Cambiar a Modo Manual")
-        self.btn_toggle_modo.setMinimumHeight(36)
-        self.btn_toggle_modo.setToolTip("Conmutar entre operación automática y manual")
-        controles.addWidget(self.btn_toggle_modo)
-
-        controles.addWidget(QtWidgets.QLabel("Estrategia activa"))
-        self.combo_estrategia = QtWidgets.QComboBox()
-        self.combo_estrategia.setMinimumHeight(30)
-        self.combo_estrategia.setToolTip("Algoritmo de decisión de riego")
-        self.combo_estrategia.addItems(
-            ["UMBRAL_FIJO", "PROGRAMADA_HORARIO", "PREDICTIVA_RAG"]
-        )
-        controles.addWidget(self.combo_estrategia)
-
-        separador = QtWidgets.QFrame()
-        separador.setFrameShape(QtWidgets.QFrame.HLine)
-        separador.setStyleSheet(f"color: {COLORS['surface1']};")
-        controles.addWidget(separador)
-
-        fila_duracion = QtWidgets.QHBoxLayout()
-        fila_duracion.setSpacing(6)
-        self.lbl_duracion = QtWidgets.QLabel("Duración")
-        self.lbl_duracion.setObjectName("cardDetalle")
-        self.lbl_duracion.setToolTip(
-            f"Rango permitido: {self.zona.t_min}–{self.zona.t_max} s"
-        )
-        fila_duracion.addWidget(self.lbl_duracion)
-
-        self.spin_duracion_manual = QtWidgets.QSpinBox()
-        self.spin_duracion_manual.setRange(self.zona.t_min, self.zona.t_max)
-        self.spin_duracion_manual.setValue(
-            min(max(10, self.zona.t_min), self.zona.t_max)
-        )
-        self.spin_duracion_manual.setSuffix(" s")
-        self.spin_duracion_manual.setMinimumHeight(30)
-        fila_duracion.addWidget(self.spin_duracion_manual, 1)
-        controles.addLayout(fila_duracion)
-
-        self.lbl_volumen_estimado = QtWidgets.QLabel("")
-        self.lbl_volumen_estimado.setObjectName("cardStats")
-        controles.addWidget(self.lbl_volumen_estimado)
-        self._actualizar_volumen_estimado()
-
-        self.btn_regar_manual = QtWidgets.QPushButton("💧 Activar riego manual")
-        self.btn_regar_manual.setEnabled(False)
-        self.btn_regar_manual.setMinimumHeight(32)
-        self.btn_regar_manual.setToolTip("Requiere modo manual y confirmación")
-        controles.addWidget(self.btn_regar_manual)
-
-        self.btn_detener_riego = QtWidgets.QPushButton("⏹ Detener riego")
-        self.btn_detener_riego.setObjectName("btnSecundario")
-        self.btn_detener_riego.setEnabled(False)
-        self.btn_detener_riego.setMinimumHeight(32)
-        self.btn_detener_riego.setToolTip("Cortar el riego manual en curso")
-        controles.addWidget(self.btn_detener_riego)
-
-        controles.addStretch(1)
-        scroll.setWidget(contenido)
-        layout.addWidget(scroll, 1)
-
-        self.btn_emergencia = QtWidgets.QPushButton("🚨 PARADA DE EMERGENCIA")
-        self.btn_emergencia.setObjectName("btnEmergencia")
-        self.btn_emergencia.setMinimumHeight(38)
-        self.btn_emergencia.setToolTip("Detiene la bomba de inmediato y bloquea el sistema")
-        layout.addWidget(self.btn_emergencia)
-
-        self.btn_reset_emergencia = QtWidgets.QPushButton("🔄 Restablecer parada")
-        self.btn_reset_emergencia.setObjectName("btnReset")
-        self.btn_reset_emergencia.setEnabled(False)
-        self.btn_reset_emergencia.setMinimumHeight(32)
-        self.btn_reset_emergencia.setToolTip("Disponible únicamente tras una parada de emergencia")
-        layout.addWidget(self.btn_reset_emergencia)
-
-        return grupo
-
-    def _construir_bitacora(self) -> QtWidgets.QGroupBox:
-        grupo = QtWidgets.QGroupBox("Bitácora de eventos")
-        self.grupo_log = grupo
-        self._altura_log = 140
-        self._bitacora_visible = True
-        grupo.setMaximumHeight(self._altura_log)
-        layout = QtWidgets.QVBoxLayout(grupo)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(6)
-
-        barra = QtWidgets.QHBoxLayout()
-        barra.setSpacing(6)
-
-        barra.addWidget(QtWidgets.QLabel("Filtrar"))
-        self.combo_filtro_log = QtWidgets.QComboBox()
-        self.combo_filtro_log.addItems(
-            ["Todos", "Riego", "FSM", "Sistema", "Errores"]
-        )
-        self.combo_filtro_log.setToolTip("Filtrar los mensajes de la bitácora")
-        barra.addWidget(self.combo_filtro_log)
-
-        self.chk_autoscroll = QtWidgets.QCheckBox("Autoscroll")
-        self.chk_autoscroll.setChecked(True)
-        barra.addWidget(self.chk_autoscroll)
-        barra.addStretch(1)
-
-        self.btn_colapsar_log = QtWidgets.QPushButton("Ocultar")
-        self.btn_colapsar_log.setObjectName("btnGhost")
-        self.btn_colapsar_log.setToolTip("Ocultar o mostrar el panel de bitácora")
-        barra.addWidget(self.btn_colapsar_log)
-
-        self.btn_copiar_log = QtWidgets.QPushButton("Copiar")
-        self.btn_copiar_log.setObjectName("btnGhost")
-        barra.addWidget(self.btn_copiar_log)
-
-        self.btn_limpiar_log = QtWidgets.QPushButton("Limpiar")
-        self.btn_limpiar_log.setObjectName("btnGhost")
-        barra.addWidget(self.btn_limpiar_log)
-
-        self.btn_exportar_log = QtWidgets.QPushButton("Exportar")
-        self.btn_exportar_log.setObjectName("btnGhost")
-        barra.addWidget(self.btn_exportar_log)
-
-        layout.addLayout(barra)
-
-        self.txt_log = QtWidgets.QTextEdit()
-        self.txt_log.setReadOnly(True)
-        self.txt_log.setAcceptRichText(True)
-        self.txt_log.setMaximumHeight(95)
-        layout.addWidget(self.txt_log)
-        return grupo
+        self.tabs_centrales.addTab(self.tab_telemetria, "1. Telemetría en Vivo")
+        self.tabs_centrales.addTab(self.tab_cognitiva, "2. Auditoría Cognitiva RAG")
+        self.tabs_centrales.addTab(self.tab_estrategias, "3. Estrategias y Fórmulas")
+        return self.tabs_centrales
 
     def _crear_menus(self):
         barra = self.menuBar()
         barra.setNativeMenuBar(False)
 
         archivo = barra.addMenu("&Archivo")
-        self.act_exportar_png = QtGui.QAction("Exportar gráfica (PNG)...", self)
-        self.act_exportar_png.setShortcut(QtGui.QKeySequence("Ctrl+Shift+G"))
-        self.act_exportar_png.triggered.connect(self._exportar_grafica_png)
-        archivo.addAction(self.act_exportar_png)
-
-        self.act_exportar_csv = QtGui.QAction("Exportar serie (CSV)...", self)
-        self.act_exportar_csv.setShortcut(QtGui.QKeySequence("Ctrl+Shift+C"))
-        self.act_exportar_csv.triggered.connect(self._exportar_csv)
-        archivo.addAction(self.act_exportar_csv)
-
-        self.act_exportar_log = QtGui.QAction("Exportar bitácora...", self)
-        self.act_exportar_log.setShortcut(QtGui.QKeySequence("Ctrl+Shift+L"))
-        self.act_exportar_log.triggered.connect(self._exportar_bitacora)
-        archivo.addAction(self.act_exportar_log)
+        for texto, shortcut, handler in (
+            ("Exportar gráfica (PNG)...", "Ctrl+Shift+G", self.tab_telemetria.exportar_png),
+            ("Exportar serie (CSV)...", "Ctrl+Shift+C", self.tab_telemetria.exportar_csv),
+            ("Exportar bitácora...", "Ctrl+Shift+L", self.panel_bitacora.exportar),
+        ):
+            act = QtGui.QAction(texto, self)
+            act.setShortcut(QtGui.QKeySequence(shortcut))
+            act.triggered.connect(handler)
+            archivo.addAction(act)
 
         archivo.addSeparator()
         salir = QtGui.QAction("Salir", self)
@@ -553,12 +358,12 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         ver = barra.addMenu("&Ver")
         self.act_pausa = QtGui.QAction("Pausar gráfica", self, checkable=True)
         self.act_pausa.setShortcut(QtGui.QKeySequence("Ctrl+P"))
-        self.act_pausa.toggled.connect(self._set_pausa)
+        self.act_pausa.toggled.connect(self.tab_telemetria.set_pausa)
         ver.addAction(self.act_pausa)
 
         limpiar = QtGui.QAction("Limpiar gráfica", self)
         limpiar.setShortcut(QtGui.QKeySequence("Ctrl+L"))
-        limpiar.triggered.connect(self._limpiar_grafica)
+        limpiar.triggered.connect(self.tab_telemetria.limpiar_grafica)
         ver.addAction(limpiar)
 
         self.act_bitacora = QtGui.QAction("Mostrar bitácora", self, checkable=True)
@@ -585,12 +390,10 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
     def _crear_barra_estado(self):
         barra = self.statusBar()
         barra.setSizeGripEnabled(True)
-
         self.lbl_status_conexion = QtWidgets.QLabel("Telemetría: sin datos")
         self.lbl_status_modo = QtWidgets.QLabel("Modo: —")
         self.lbl_status_actualizacion = QtWidgets.QLabel("Última lectura: —")
         self.lbl_status_reloj = QtWidgets.QLabel("")
-
         barra.addWidget(self.lbl_status_conexion, 1)
         barra.addPermanentWidget(self.lbl_status_modo)
         barra.addPermanentWidget(self.lbl_status_actualizacion)
@@ -604,7 +407,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
         self._timer_grafica = QtCore.QTimer(self)
         self._timer_grafica.setInterval(1000)
-        self._timer_grafica.timeout.connect(self._refrescar_grafica)
+        self._timer_grafica.timeout.connect(lambda: self._refrescar_grafica())
         self._timer_grafica.start()
 
         self._timer_kpi = QtCore.QTimer(self)
@@ -620,25 +423,27 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.btn_emergencia.clicked.connect(self._on_emergencia_clicked)
         self.btn_reset_emergencia.clicked.connect(self._on_reset_emergencia_clicked)
 
-        self.spin_duracion_manual.valueChanged.connect(self._actualizar_volumen_estimado)
-        self.combo_series.currentIndexChanged.connect(self._on_serie_changed)
-        self.combo_ventana.currentIndexChanged.connect(self._on_ventana_changed)
-        self.btn_pausa.toggled.connect(self._set_pausa)
-        self.btn_limpiar_grafica.clicked.connect(self._limpiar_grafica)
-        self.btn_png.clicked.connect(self._exportar_grafica_png)
-        self.btn_csv.clicked.connect(self._exportar_csv)
+        self.tab_telemetria.notificacion.connect(lambda msg, niv: self._mostrar_toast(msg, niv))
+        self.tab_telemetria.bitacora_evento.connect(self._log_mensaje)
+        self.tab_telemetria.limpieza_solicitada.connect(self._on_grafica_limpiada)
+        self.tab_telemetria.pausa_cambiada.connect(self._on_pausa_grafica_cambiada)
 
-        self.combo_filtro_log.currentIndexChanged.connect(self._render_log)
-        self.chk_autoscroll.toggled.connect(self._render_log)
-        self.btn_colapsar_log.clicked.connect(self._toggle_bitacora)
-        self.btn_copiar_log.clicked.connect(self._copiar_bitacora)
-        self.btn_limpiar_log.clicked.connect(self._limpiar_bitacora)
-        self.btn_exportar_log.clicked.connect(self._exportar_bitacora)
+        self.panel_bitacora.notificacion.connect(lambda msg, niv: self._mostrar_toast(msg, niv))
+        self.panel_bitacora.visibilidad_cambiada.connect(self._on_bitacora_visibilidad)
+
+        self.tab_estrategias.estrategia_solicitada.connect(self._seleccionar_estrategia_por_nombre)
+        self.tab_estrategias.refresco_solicitado.connect(self._actualizar_panel_estrategias)
 
         self.bridge.telemetria_recibida.connect(self.actualizar_telemetria)
         self.bridge.estado_cambiado.connect(self.actualizar_estado_fsm)
         self.bridge.evento_riego_registrado.connect(self.registrar_evento_riego_gui)
         self.bridge.alerta_emergencia.connect(self.mostrar_alerta_emergencia)
+
+        self.tabs_centrales.currentChanged.connect(self._on_tab_central_changed)
+        if hasattr(self.bridge, "solicitud_hitl"):
+            self.bridge.solicitud_hitl.connect(self.tab_cognitiva.mostrar_tarjeta_hitl)
+        if hasattr(self.bridge, "respuesta_consultor_rag"):
+            self.bridge.respuesta_consultor_rag.connect(self.tab_cognitiva.mostrar_respuesta_rag)
 
     def _restaurar_geometria(self):
         geometria = self._settings.value("geometria")
@@ -669,9 +474,9 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         bitacora_visible = self._settings.value("bitacora_visible", True, type=bool)
         self._set_bitacora_visible(bool(bitacora_visible))
 
-        self._serie_actual = self.combo_series.currentData()
-        self._ventana_segundos = int(self.combo_ventana.currentData())
-        self._cambiar_serie_visual()
+        self.tab_telemetria._serie_actual = self.combo_series.currentData()
+        self.tab_telemetria._ventana_segundos = int(self.combo_ventana.currentData())
+        self.tab_telemetria.cambiar_serie_visual()
 
     def _guardar_preferencias(self):
         self._settings.setValue("geometria", self.saveGeometry())
@@ -679,9 +484,10 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._settings.setValue("ventana", self._ventana_segundos)
         self._settings.setValue("filtro_log", self.combo_filtro_log.currentText())
         self._settings.setValue("autoscroll", self.chk_autoscroll.isChecked())
-        self._settings.setValue("bitacora_visible", self._bitacora_visible)
+        self._settings.setValue("bitacora_visible", self.panel_bitacora._bitacora_visible)
         self._settings.sync()
 
+    # --- Utilidades de formato y cálculo ---
     @staticmethod
     def _numero(valor) -> Optional[float]:
         try:
@@ -696,8 +502,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             return float(valor)
         if isinstance(valor, str):
             try:
-                texto = valor.replace("Z", "+00:00")
-                fecha = datetime.fromisoformat(texto)
+                fecha = datetime.fromisoformat(valor.replace("Z", "+00:00"))
                 if fecha.tzinfo is None:
                     fecha = fecha.replace(tzinfo=timezone.utc)
                 return fecha.timestamp()
@@ -706,14 +511,8 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         return time.time()
 
     @staticmethod
-    def _hora_local(timestamp: float, con_fecha: bool = False) -> str:
-        formato = "%d/%m %H:%M:%S" if con_fecha else "%H:%M:%S"
-        return datetime.fromtimestamp(timestamp).strftime(formato)
-
-    def _formatear_volumen(self, volumen_ml: float) -> str:
-        if volumen_ml >= 1000.0:
-            return f"{volumen_ml / 1000.0:.2f} L"
-        return f"{volumen_ml:.0f} ml"
+    def _formatear_volumen(volumen_ml: float) -> str:
+        return f"{volumen_ml / 1000.0:.2f} L" if volumen_ml >= 1000.0 else f"{volumen_ml:.0f} ml"
 
     @staticmethod
     def _formatear_minutos(minutos: float) -> str:
@@ -725,13 +524,17 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             return f"{minutos / 60.0:.1f} h"
         return f"{minutos / 1440.0:.1f} d"
 
-    def _actualizar_volumen_estimado(self):
-        duracion = self.spin_duracion_manual.value()
-        volumen = self.zona.calcular_volumen(duracion)
-        self.lbl_volumen_estimado.setText(
-            f"Volumen estimado: {self._formatear_volumen(volumen)}"
-        )
+    @staticmethod
+    def _fecha_local(valor) -> Optional[datetime]:
+        if not valor:
+            return None
+        try:
+            fecha = datetime.fromisoformat(str(valor).replace("Z", "+00:00"))
+            return fecha.astimezone() if fecha.tzinfo is not None else fecha
+        except ValueError:
+            return None
 
+    # --- Actualización de telemetría, estado y KPIs ---
     def actualizar_telemetria(self, data: dict):
         """Actualiza tarjetas y series con la telemetría entrante, sin evaluar reglas."""
         if not isinstance(data, dict):
@@ -747,32 +550,58 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
         self._ultima_telemetria_mono = time.monotonic()
         self._ultima_telemetria_dt = datetime.now()
+        self.tab_telemetria.agregar_muestra(timestamp, humedad, temperatura, humedad_ambiente)
 
         if humedad is not None:
             self._humedad_anterior = self._humedad_actual
             self._humedad_actual = humedad
-            self._series["humedad_suelo"].append((timestamp, humedad))
-            self._min_sesion = (
-                humedad if self._min_sesion is None else min(self._min_sesion, humedad)
-            )
-            self._max_sesion = (
-                humedad if self._max_sesion is None else max(self._max_sesion, humedad)
-            )
+            self._min_sesion = humedad if self._min_sesion is None else min(self._min_sesion, humedad)
+            self._max_sesion = humedad if self._max_sesion is None else max(self._max_sesion, humedad)
             self._actualizar_tarjeta_humedad(humedad)
 
         if temperatura is not None:
-            self._series["temperatura"].append((timestamp, temperatura))
-            self._actualizar_tarjeta_temperatura(temperatura)
+            self._temperatura_actual = temperatura
+            estado_t = "ok" if 15.0 <= temperatura <= 32.0 else "warn"
+            self.card_temperatura.actualizar_valor(
+                f"{temperatura:.1f} °C", COLORS["peach"] if estado_t == "ok" else COLORS["yellow"]
+            )
+            self.card_temperatura.actualizar_estado(estado_t)
+            self.card_temperatura.actualizar_detalle("Rango operativo DHT22 −40…80 °C")
+            self.card_temperatura.actualizar_stats("Variable ambiental de apoyo")
 
         if humedad_ambiente is not None:
-            self._series["humedad_ambiente"].append((timestamp, humedad_ambiente))
-            self._actualizar_tarjeta_humedad_ambiente(humedad_ambiente)
+            self._humedad_ambiente_actual = humedad_ambiente
+            estado_h = "ok" if 40.0 <= humedad_ambiente <= 80.0 else "warn"
+            self.card_hum_amb.actualizar_valor(
+                f"{humedad_ambiente:.1f} %", COLORS["teal"] if estado_h == "ok" else COLORS["yellow"]
+            )
+            self.card_hum_amb.actualizar_estado(estado_h)
+            self.card_hum_amb.actualizar_detalle("Humedad relativa del ambiente")
+            self.card_hum_amb.actualizar_stats("Apoyo para el modelo predictivo")
 
-        self._actualizar_tarjeta_bomba(bool(bomba))
+        if bomba:
+            self.card_bomba.actualizar_valor("ENCENDIDA", COLORS["green"])
+            self.card_bomba.actualizar_estado("ok", "ACTIVA")
+            self.card_bomba.actualizar_detalle("Bomba de riego en operación")
+        else:
+            self.card_bomba.actualizar_valor("APAGADA", COLORS["overlay"])
+            self.card_bomba.actualizar_estado("neutral", "INACTIVA")
+            self.card_bomba.actualizar_detalle("Bomba de riego en reposo")
+
         self._actualizar_conexion()
         self._actualizar_banner()
         self._sincronizar_controles(actualizar_estrategia=False)
-        self._actualizar_ultimo_dato(humedad, temperatura, humedad_ambiente)
+
+        valores = []
+        if humedad is not None:
+            valores.append(f"{humedad:.1f} %")
+        if temperatura is not None:
+            valores.append(f"{temperatura:.1f} °C")
+        if humedad_ambiente is not None:
+            valores.append(f"{humedad_ambiente:.1f} %")
+        self.lbl_ultimo_dato.setText(
+            f"Último dato {datetime.now().strftime('%H:%M:%S')}: {' · '.join(valores) if valores else 'sin valores'}"
+        )
 
     def _actualizar_tarjeta_humedad(self, humedad: float):
         if humedad <= self.zona.hc:
@@ -784,73 +613,19 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
         self.card_humedad.actualizar_valor(f"{humedad:.1f} %", color)
         self.card_humedad.actualizar_estado(estado)
-        self.card_humedad.actualizar_detalle(
-            f"Banda {self.zona.h_min:.0f}–{self.zona.h_max:.0f} % · Hc {self.zona.hc:.0f} %"
-        )
+        self.card_humedad.actualizar_detalle(f"Banda {self.zona.h_min:.0f}–{self.zona.h_max:.0f} % · Hc {self.zona.hc:.0f} %")
 
-        tendencia = "→"
-        delta = 0.0
+        tendencia, delta = "→", 0.0
         if self._humedad_anterior is not None:
             delta = humedad - self._humedad_anterior
-            if delta > 0.05:
-                tendencia = "↑"
-            elif delta < -0.05:
-                tendencia = "↓"
+            tendencia = "↑" if delta > 0.05 else ("↓" if delta < -0.05 else "→")
         self.card_humedad.actualizar_stats(
             f"Mín {self._min_sesion:.1f} % · Máx {self._max_sesion:.1f} % · {tendencia} {delta:+.1f}"
         )
         valores = [valor for _, valor in self._series["humedad_suelo"]]
         if valores:
-            en_banda = sum(
-                1 for valor in valores if self.zona.h_min <= valor <= self.zona.h_max
-            )
-            estabilidad = en_banda / len(valores) * 100.0
-            self.kpi_estabilidad.set_valor(
-                f"{estabilidad:.1f} %", "muestras en banda óptima"
-            )
-
-    def _actualizar_tarjeta_temperatura(self, temperatura: float):
-        estado = "ok" if 15.0 <= temperatura <= 32.0 else "warn"
-        color = COLORS["peach"] if estado == "ok" else COLORS["yellow"]
-        self.card_temperatura.actualizar_valor(f"{temperatura:.1f} °C", color)
-        self.card_temperatura.actualizar_estado(estado)
-        self.card_temperatura.actualizar_detalle("Rango operativo DHT22 −40…80 °C")
-        self.card_temperatura.actualizar_stats("Variable ambiental de apoyo")
-
-    def _actualizar_tarjeta_humedad_ambiente(self, humedad: float):
-        estado = "ok" if 40.0 <= humedad <= 80.0 else "warn"
-        color = COLORS["teal"] if estado == "ok" else COLORS["yellow"]
-        self.card_hum_amb.actualizar_valor(f"{humedad:.1f} %", color)
-        self.card_hum_amb.actualizar_estado(estado)
-        self.card_hum_amb.actualizar_detalle("Humedad relativa del ambiente")
-        self.card_hum_amb.actualizar_stats("Apoyo para el modelo predictivo")
-
-    def _actualizar_tarjeta_bomba(self, activa: bool):
-        if activa:
-            self.card_bomba.actualizar_valor("ENCENDIDA", COLORS["green"])
-            self.card_bomba.actualizar_estado("ok", "ACTIVA")
-            self.card_bomba.actualizar_detalle("Bomba de riego en operación")
-        else:
-            self.card_bomba.actualizar_valor("APAGADA", COLORS["overlay"])
-            self.card_bomba.actualizar_estado("neutral", "INACTIVA")
-            self.card_bomba.actualizar_detalle("Bomba de riego en reposo")
-
-    def _actualizar_ultimo_dato(
-        self,
-        humedad: Optional[float],
-        temperatura: Optional[float],
-        humedad_ambiente: Optional[float],
-    ):
-        valores = []
-        if humedad is not None:
-            valores.append(f"{humedad:.1f} %")
-        if temperatura is not None:
-            valores.append(f"{temperatura:.1f} °C")
-        if humedad_ambiente is not None:
-            valores.append(f"{humedad_ambiente:.1f} %")
-        hora = datetime.now().strftime("%H:%M:%S")
-        detalle = " · ".join(valores) if valores else "sin valores"
-        self.lbl_ultimo_dato.setText(f"Último dato {hora}: {detalle}")
+            en_banda = sum(1 for v in valores if self.zona.h_min <= v <= self.zona.h_max)
+            self.kpi_estabilidad.set_valor(f"{en_banda / len(valores) * 100.0:.1f} %", "muestras en banda óptima")
 
     def actualizar_estado_fsm(self, estado_nombre: str, detalle: str):
         self.lbl_estado_fsm.set_nivel(
@@ -864,21 +639,20 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             if estado_nombre in ("MODO_DEGRADADO", "FALLO_TELEMETRIA", "FALLO_PERSISTENCIA")
             else "info"
         )
-        self._log_mensaje(
-            f"Transición a {ETIQUETAS_FSM.get(estado_nombre, estado_nombre)}: {detalle}",
-            "FSM",
-            nivel_log,
-        )
+        self._log_mensaje(f"Transición a {ETIQUETAS_FSM.get(estado_nombre, estado_nombre)}: {detalle}", "FSM", nivel_log)
         self._sincronizar_controles(actualizar_estrategia=True)
         self._actualizar_banner()
 
     def registrar_evento_riego_gui(self, ev: dict):
         volumen = self._numero(ev.get("volumen_ml")) or 0.0
         duracion = ev.get("duracion_segundos", 0)
+        ahora_local = datetime.now()
+        self._ultimo_riego_sesion_dt = ahora_local
+        ev_copia = dict(ev)
+        ev_copia.setdefault("fecha_hora", ahora_local.isoformat())
+        self._eventos_sesion.append(ev_copia)
         self._log_mensaje(
-            f"Riego {ev.get('origen', '—')} · {duracion} s · "
-            f"{self._formatear_volumen(volumen)} · "
-            f"{ev.get('motivo', '')}",
+            f"Riego {ev.get('origen', '—')} · {duracion} s · {self._formatear_volumen(volumen)} · {ev.get('motivo', '')}",
             "RIEGO",
             "ok",
         )
@@ -891,19 +665,13 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._sincronizar_controles(actualizar_estrategia=True)
         self._mostrar_toast("Parada de emergencia activa", "critical", 5000)
 
-    def _nivel_estado(self, estado_nombre: str) -> str:
+    @staticmethod
+    def _nivel_estado(estado_nombre: str) -> str:
         if estado_nombre in ("PARADA_EMERGENCIA", "FALLO_ACTUADOR"):
             return "critical"
-        if estado_nombre in (
-            "MODO_DEGRADADO",
-            "FALLO_TELEMETRIA",
-            "FALLO_PERSISTENCIA",
-            "FALLO_MOTOR_PREDICTIVO",
-        ):
+        if estado_nombre in ("MODO_DEGRADADO", "FALLO_TELEMETRIA", "FALLO_PERSISTENCIA", "FALLO_MOTOR_PREDICTIVO"):
             return "warn"
-        if estado_nombre in ("MODO_AUTOMATICO", "MODO_MANUAL"):
-            return "ok"
-        return "neutral"
+        return "ok" if estado_nombre in ("MODO_AUTOMATICO", "MODO_MANUAL") else "neutral"
 
     def _sincronizar_controles(self, actualizar_estrategia: bool = True):
         try:
@@ -928,34 +696,26 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             self.btn_toggle_modo.setText("Cambiar a Modo Manual")
 
         self.btn_toggle_modo.setEnabled(not emergencia)
-        self.lbl_modo_badge.setToolTip(
-            f"Subestado: {estado.get('subestado_manual') or estado.get('subestado_auto') or '—'}"
-        )
+        subestado = estado.get("subestado_manual") or estado.get("subestado_auto") or "—"
+        self.lbl_modo_badge.setToolTip(f"Subestado: {subestado}")
 
         estado_nombre = str(estado.get("estado_general", ""))
         self.lbl_estado_fsm.set_nivel(
             f"FSM · {ETIQUETAS_FSM.get(estado_nombre, estado_nombre)}",
             self._nivel_estado(estado_nombre),
         )
-        self.lbl_estado_fsm.setToolTip(
-            f"Subestado: {estado.get('subestado_manual') or estado.get('subestado_auto') or '—'}"
-        )
+        self.lbl_estado_fsm.setToolTip(f"Subestado: {subestado}")
 
         manual_activo = manual and not emergencia
         self.spin_duracion_manual.setEnabled(manual_activo)
         self.btn_regar_manual.setEnabled(manual_activo and not riego_activo)
-        self.btn_detener_riego.setEnabled(
-            manual_activo and (riego_activo or bomba_activa)
-        )
+        self.btn_detener_riego.setEnabled(manual_activo and (riego_activo or bomba_activa))
         self.btn_emergencia.setEnabled(not emergencia)
         self.btn_reset_emergencia.setEnabled(emergencia)
 
         estrategia = str(estado.get("estrategia_activa", ""))
         self.lbl_estrategia_badge.set_nivel(estrategia or "SIN ESTRATEGIA", "info")
-        self.lbl_estrategia_badge.setToolTip("Estrategia de decisión activa")
-        self.lbl_status_modo.setText(
-            f"Modo: {'Manual' if manual else 'Automático'} · Estrategia: {estrategia}"
-        )
+        self.lbl_status_modo.setText(f"Modo: {'Manual' if manual else 'Automático'} · Estrategia: {estrategia}")
 
         if (
             actualizar_estrategia
@@ -970,20 +730,15 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
     def _actualizar_conexion(self):
         if self._ultima_telemetria_mono is None:
-            nivel = "offline"
-            texto = "SIN DATOS"
-            detalle = "esperando nodo"
+            nivel, texto, detalle = "offline", "SIN DATOS", "esperando nodo"
         else:
             edad = max(0.0, time.monotonic() - self._ultima_telemetria_mono)
             if edad <= UMBRAL_TELEMETRIA_ESTABLE_S:
-                nivel = "ok"
-                texto = "EN LÍNEA"
+                nivel, texto = "ok", "EN LÍNEA"
             elif edad <= UMBRAL_TELEMETRIA_OBSOLETA_S:
-                nivel = "warn"
-                texto = "DATOS OBSOLETOS"
+                nivel, texto = "warn", "DATOS OBSOLETOS"
             else:
-                nivel = "critical"
-                texto = "SIN CONEXIÓN"
+                nivel, texto = "critical", "SIN CONEXIÓN"
             detalle = f"hace {edad:.0f} s"
 
         if nivel != self._nivel_conexion:
@@ -992,63 +747,41 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.lbl_status_conexion.setText(f"Telemetría: {texto.lower()} · {detalle}")
 
         if self._ultima_telemetria_dt is not None:
-            hora = self._ultima_telemetria_dt.strftime("%H:%M:%S")
             edad = max(0.0, time.monotonic() - (self._ultima_telemetria_mono or 0.0))
             self.lbl_status_actualizacion.setText(
-                f"Última lectura: {hora} (hace {edad:.0f} s)"
+                f"Última lectura: {self._ultima_telemetria_dt:%H:%M:%S} (hace {edad:.0f} s)"
             )
         else:
             self.lbl_status_actualizacion.setText("Última lectura: —")
 
     def _actualizar_banner(self):
-        clave = ""
-        nivel = "info"
-        texto = ""
-
+        clave, nivel, texto = "", "info", ""
         if self._estado_cache.get("estado_general") == "PARADA_EMERGENCIA":
             motivo = self._estado_cache.get("motivo_emergencia") or "Intervención requerida"
-            clave = f"emergencia:{motivo}"
-            nivel = "critical"
-            texto = f"Parada de emergencia activa: {motivo}"
+            clave, nivel, texto = f"emergencia:{motivo}", "critical", f"Parada de emergencia activa: {motivo}"
         elif self._nivel_conexion == "critical":
-            clave = "telemetria_sin_conexion"
-            nivel = "critical"
-            texto = (
-                "No se reciben datos de campo. La última lectura supera los "
-                f"{UMBRAL_TELEMETRIA_OBSOLETA_S:.0f} s."
-            )
+            clave, nivel = "telemetria_sin_conexion", "critical"
+            texto = f"No se reciben datos de campo. La última lectura supera los {UMBRAL_TELEMETRIA_OBSOLETA_S:.0f} s."
         elif self._nivel_conexion == "warn":
-            clave = "telemetria_obsoleta"
-            nivel = "warn"
+            clave, nivel = "telemetria_obsoleta", "warn"
             texto = "La telemetría presenta retraso; verifique el enlace con el nodo de campo."
         elif self._humedad_actual is not None and self._humedad_actual <= self.zona.hc:
-            clave = "humedad_critica"
-            nivel = "critical"
-            texto = (
-                f"Humedad del suelo en {self._humedad_actual:.1f} %, por debajo del "
-                f"umbral crítico Hc ({self.zona.hc:.0f} %)."
-            )
+            clave, nivel = "humedad_critica", "critical"
+            texto = f"Humedad del suelo en {self._humedad_actual:.1f} %, por debajo del umbral crítico Hc ({self.zona.hc:.0f} %)."
         elif self._humedad_actual is not None and self._humedad_actual < self.zona.h_min:
-            clave = "humedad_baja"
-            nivel = "warn"
-            texto = (
-                f"Humedad del suelo en {self._humedad_actual:.1f} %, por debajo de la "
-                f"banda óptima ({self.zona.h_min:.0f}–{self.zona.h_max:.0f} %)."
-            )
+            clave, nivel = "humedad_baja", "warn"
+            texto = f"Humedad del suelo en {self._humedad_actual:.1f} %, por debajo de la banda óptima ({self.zona.h_min:.0f}–{self.zona.h_max:.0f} %)."
 
         if not clave:
             self.banner.ocultar()
             self._banner_clave = ""
             self._banner_ack = ""
             return
-
         if clave != self._banner_clave:
             self._banner_ack = ""
-
         if clave == self._banner_ack:
             self.banner.ocultar()
             return
-
         if clave != self._banner_clave or not self.banner.isVisible():
             self.banner.mostrar(texto, nivel)
             self._banner_clave = clave
@@ -1063,160 +796,50 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._actualizar_conexion()
         self._sincronizar_controles(actualizar_estrategia=False)
         self._actualizar_banner()
-
-    def _mostrar_toast(self, mensaje: str, nivel: str = "info", duracion_ms: int = 3200):
-        if hasattr(self, "toast"):
-            self.toast.mostrar(mensaje, nivel, duracion_ms)
-
-    def _log_mensaje(self, mensaje: str, categoria: str = "SISTEMA", nivel: str = "info"):
-        self._log_entries.append(
-            {
-                "hora": datetime.now(),
-                "categoria": categoria,
-                "nivel": nivel,
-                "mensaje": mensaje,
-            }
-        )
-        if len(self._log_entries) > 500:
-            self._log_entries = self._log_entries[-500:]
-        self._render_log()
-
-    def _render_log(self):
-        if not hasattr(self, "txt_log"):
-            return
-        filtro = self.combo_filtro_log.currentText()
-        categoria_objetivo = {
-            "Riego": "RIEGO",
-            "FSM": "FSM",
-            "Sistema": "SISTEMA",
-        }.get(filtro)
-
-        lineas = []
-        for entrada in self._log_entries:
-            if categoria_objetivo and entrada["categoria"] != categoria_objetivo:
-                continue
-            if filtro == "Errores" and entrada["nivel"] not in ("error", "critical"):
-                continue
-            color = NIVELES_LOG.get(entrada["nivel"], COLORS["subtext"])
-            hora = entrada["hora"].strftime("%H:%M:%S")
-            lineas.append(
-                f'<span style="color:{COLORS["overlay"]}">[{hora}]</span> '
-                f'<span style="color:{color}; font-weight:700">'
-                f'[{html.escape(entrada["categoria"])}]</span> '
-                f'<span style="color:{color}">{html.escape(entrada["mensaje"])}</span>'
-            )
-
-        cursor = self.txt_log.textCursor()
-        posicion = cursor.position()
-        self.txt_log.setHtml("<br>".join(lineas))
-        if self.chk_autoscroll.isChecked():
-            self.txt_log.moveCursor(QtGui.QTextCursor.End)
-        else:
-            cursor = self.txt_log.textCursor()
-            cursor.setPosition(min(posicion, len(self.txt_log.toPlainText())))
-            self.txt_log.setTextCursor(cursor)
-
-    def _toggle_bitacora(self):
-        self._set_bitacora_visible(not self._bitacora_visible)
-
-    def _set_bitacora_visible(self, visible: bool):
-        self._bitacora_visible = bool(visible)
-        self.txt_log.setVisible(self._bitacora_visible)
-        self.grupo_log.setMaximumHeight(
-            self._altura_log if self._bitacora_visible else 72
-        )
-        self.btn_colapsar_log.setText("Ocultar" if self._bitacora_visible else "Mostrar")
-        if hasattr(self, "act_bitacora"):
-            self.act_bitacora.blockSignals(True)
-            self.act_bitacora.setChecked(self._bitacora_visible)
-            self.act_bitacora.blockSignals(False)
-
-    def _copiar_bitacora(self):
-        QtWidgets.QApplication.clipboard().setText(self.txt_log.toPlainText())
-        self._mostrar_toast("Bitácora copiada al portapapeles", "ok")
-
-    def _limpiar_bitacora(self):
-        self._log_entries.clear()
-        self._render_log()
-        self._mostrar_toast("Bitácora limpiada", "info")
-
-    def _exportar_bitacora(self):
-        ruta, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Exportar bitácora",
-            f"bitacora_{datetime.now():%Y%m%d_%H%M%S}.txt",
-            "Texto (*.txt)",
-        )
-        if not ruta:
-            return
-        try:
-            with open(ruta, "w", encoding="utf-8") as archivo:
-                for entrada in self._log_entries:
-                    archivo.write(
-                        f"[{entrada['hora'].strftime('%Y-%m-%d %H:%M:%S')}] "
-                        f"[{entrada['categoria']}] [{entrada['nivel']}] "
-                        f"{entrada['mensaje']}\n"
-                    )
-            self._mostrar_toast("Bitácora exportada", "ok")
-        except OSError as error:
-            QtWidgets.QMessageBox.warning(self, "Exportación fallida", str(error))
+        self._actualizar_panel_estrategias()
 
     def _actualizar_kpis(self):
-        if self.repositorio is None:
+        if self.repositorio is None and not self._eventos_sesion:
             return
         try:
-            eventos = self.repositorio.obtener_eventos_riego(self.zona.zona_id, limite=200)
             hoy = datetime.now().date()
-            eventos_hoy = []
-            for evento in eventos:
-                fecha = self._fecha_local(evento.get("fecha_hora"))
-                if fecha is not None and fecha.date() == hoy:
-                    eventos_hoy.append(evento)
+            eventos_por_id: Dict[str, dict] = {}
+            if self.repositorio is not None:
+                for ev in self.repositorio.obtener_eventos_riego(self.zona.zona_id, limite=200):
+                    eventos_por_id[str(ev.get("evento_id") or id(ev))] = ev
+            for ev in self._eventos_sesion:
+                eid = str(ev.get("evento_id") or id(ev))
+                eventos_por_id.setdefault(eid, ev)
 
-            volumen = sum(
-                float(evento.get("volumen_ml", 0.0))
-                for evento in eventos_hoy
-                if evento.get("exitoso", 1)
-            )
+            eventos_hoy = [
+                ev for ev in eventos_por_id.values()
+                if (f := self._fecha_local(ev.get("fecha_hora"))) is not None and f.date() == hoy
+            ]
+            volumen = sum(float(ev.get("volumen_ml", 0.0)) for ev in eventos_hoy if ev.get("exitoso", 1))
             self.kpi_riegos.set_valor(str(len(eventos_hoy)), "eventos de hoy")
-            self.kpi_volumen.set_valor(
-                self._formatear_volumen(volumen), "consumo acumulado"
-            )
+            self.kpi_volumen.set_valor(self._formatear_volumen(volumen), "consumo acumulado")
 
-            minutos = self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id)
-            self.kpi_ultimo.set_valor(
-                self._formatear_minutos(minutos), "desde el último evento"
-            )
+            minutos = 999999.0
+            if self._ultimo_riego_sesion_dt is not None:
+                minutos = max(0.0, (datetime.now() - self._ultimo_riego_sesion_dt).total_seconds() / 60.0)
+            elif self.repositorio is not None:
+                minutos = self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id)
+
+            if len(eventos_hoy) == 0 and minutos > 1440.0:
+                self.kpi_ultimo.set_valor("Sin riegos hoy", "en espera de ciclo")
+            else:
+                self.kpi_ultimo.set_valor(self._formatear_minutos(minutos), "desde el último evento")
         except Exception:
-            self.kpi_riegos.set_valor("—", "sin datos")
-            self.kpi_volumen.set_valor("—", "sin datos")
-            self.kpi_ultimo.set_valor("—", "sin datos")
+            for tile in (self.kpi_riegos, self.kpi_volumen, self.kpi_ultimo):
+                tile.set_valor("—", "sin datos")
 
-    @staticmethod
-    def _fecha_local(valor) -> Optional[datetime]:
-        if not valor:
-            return None
-        try:
-            texto = str(valor).replace("Z", "+00:00")
-            fecha = datetime.fromisoformat(texto)
-            if fecha.tzinfo is not None:
-                fecha = fecha.astimezone()
-            return fecha
-        except ValueError:
-            return None
-
+    # --- Acciones de operación y mando ---
     def _on_toggle_modo_clicked(self):
         nuevo_modo = not self.controlador.modo_manual
         try:
             self.controlador.alternar_modo(nuevo_modo)
-            self._log_mensaje(
-                f"Modo {'manual' if nuevo_modo else 'automático'} activado por el operador.",
-                "SISTEMA",
-                "ok",
-            )
-            self._mostrar_toast(
-                f"Modo {'manual' if nuevo_modo else 'automático'} activo", "ok"
-            )
+            self._log_mensaje(f"Modo {'manual' if nuevo_modo else 'automático'} activado por el operador.", "SISTEMA", "ok")
+            self._mostrar_toast(f"Modo {'manual' if nuevo_modo else 'automático'} activo", "ok")
             self._sincronizar_controles(actualizar_estrategia=True)
             self._actualizar_banner()
         except Exception as error:
@@ -1227,19 +850,14 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             return
         nombre = self.combo_estrategia.currentText()
         if nombre == "UMBRAL_FIJO":
-            estrategia = EstrategiaUmbralFija(
-                umbral_minimo=self.zona.hc,
-                duracion_segundos=self.zona.t_min,
-            )
+            estrategia = EstrategiaUmbralFija(umbral_minimo=self.zona.hc, duracion_segundos=self.zona.t_min)
         elif nombre == "PROGRAMADA_HORARIO":
             estrategia = EstrategiaProgramadaHorario()
         else:
-            estrategia = EstrategiaPredictiva()
+            estrategia = EstrategiaPredictiva(agente_predictivo=self._obtener_o_crear_agente_rag())
 
         self.controlador.establecer_estrategia(estrategia)
-        self._log_mensaje(
-            f"Estrategia activa cambiada a {nombre}.", "SISTEMA", "info"
-        )
+        self._log_mensaje(f"Estrategia activa cambiada a {nombre}.", "SISTEMA", "info")
         self._mostrar_toast(f"Estrategia activa: {nombre}", "info")
         self._sincronizar_controles(actualizar_estrategia=False)
 
@@ -1256,42 +874,28 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         if respuesta != QtWidgets.QMessageBox.Yes:
             return
         try:
-            exito = self.controlador.ejecutar_ciclo_riego_manual(duracion)
-            if exito:
-                self._log_mensaje(
-                    f"Riego manual enviado: {duracion} s · {volumen}.",
-                    "RIEGO",
-                    "ok",
-                )
+            if self.controlador.ejecutar_ciclo_riego_manual(duracion):
+                self._log_mensaje(f"Riego manual enviado: {duracion} s · {volumen}.", "RIEGO", "ok")
                 self._mostrar_toast("Comando de riego manual enviado", "ok")
             else:
-                self._log_mensaje(
-                    "El actuador no respondió al comando manual.", "ERROR", "error"
-                )
+                self._log_mensaje("El actuador no respondió al comando manual.", "ERROR", "error")
                 self._mostrar_toast("El actuador no respondió", "critical")
         except Exception as error:
             QtWidgets.QMessageBox.warning(self, "Acción bloqueada", str(error))
         self._sincronizar_controles(actualizar_estrategia=False)
 
     def _on_detener_riego_clicked(self):
-        exito = self.controlador.detener_riego_manual()
-        if exito:
+        if self.controlador.detener_riego_manual():
             self._log_mensaje("Bomba detenida manualmente.", "RIEGO", "ok")
             self._mostrar_toast("Bomba detenida", "ok")
         else:
-            self._log_mensaje(
-                "La orden de detención no fue confirmada.", "ERROR", "error"
-            )
+            self._log_mensaje("La orden de detención no fue confirmada.", "ERROR", "error")
             self._mostrar_toast("No se pudo confirmar la detención", "critical")
         self._sincronizar_controles(actualizar_estrategia=False)
 
     def _on_emergencia_clicked(self):
-        self.controlador.activar_parada_emergencia(
-            "Activada manualmente por el operador desde el panel HMI."
-        )
-        self._log_mensaje(
-            "Parada de emergencia activada desde el panel.", "ERROR", "critical"
-        )
+        self.controlador.activar_parada_emergencia("Activada manualmente por el operador desde el panel HMI.")
+        self._log_mensaje("Parada de emergencia activada desde el panel.", "ERROR", "critical")
         self._mostrar_toast("Parada de emergencia activa", "critical", 5000)
         self._sincronizar_controles(actualizar_estrategia=True)
         self._actualizar_banner()
@@ -1313,194 +917,131 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._sincronizar_controles(actualizar_estrategia=True)
         self._actualizar_banner()
 
-    def _on_serie_changed(self, index: int):
-        clave = self.combo_series.itemData(index)
-        if clave in SERIES:
-            self._serie_actual = clave
-            self._cambiar_serie_visual()
-            self._refrescar_grafica(force=True)
+    # --- Delegados de pestañas y paneles ---
+    def _mostrar_toast(self, mensaje: str, nivel: str = "info", duracion_ms: int = 3200):
+        if hasattr(self, "toast"):
+            self.toast.mostrar(mensaje, nivel, duracion_ms)
 
-    def _on_ventana_changed(self, index: int):
-        ventana = self.combo_ventana.itemData(index)
-        if ventana:
-            self._ventana_segundos = int(ventana)
-            self._refrescar_grafica(force=True)
+    def _log_mensaje(self, mensaje: str, categoria: str = "SISTEMA", nivel: str = "info"):
+        self.panel_bitacora.log_mensaje(mensaje, categoria, nivel)
 
-    def _cambiar_serie_visual(self):
-        config = SERIES[self._serie_actual]
-        self.curva.setPen(pg.mkPen(color=config["color"], width=2.4))
-        self.plot_widget.setLabel(
-            "left", f"{config['etiqueta']} ({config['unidad']})"
-        )
-        es_humedad = self._serie_actual == "humedad_suelo"
-        self.region_optima.setVisible(es_humedad)
-        self.linea_hc.setVisible(es_humedad)
-        self.linea_hmin.setVisible(es_humedad)
-        self.linea_hmax.setVisible(es_humedad)
-        if config["rango"] is not None:
-            self.plot_widget.setYRange(*config["rango"], padding=0.0)
-        else:
-            self.plot_widget.setYRange(0.0, 50.0, padding=0.0)
-        self.cursor_texto.hide()
+    def _set_bitacora_visible(self, visible: bool):
+        self.panel_bitacora.set_visible_log(visible)
 
-    def _set_pausa(self, activo: bool):
-        self._pausa_grafica = bool(activo)
-        self.btn_pausa.blockSignals(True)
-        self.btn_pausa.setChecked(self._pausa_grafica)
-        self.btn_pausa.setText("Reanudar" if self._pausa_grafica else "Pausar")
-        self.btn_pausa.blockSignals(False)
-        self.act_pausa.blockSignals(True)
-        self.act_pausa.setChecked(self._pausa_grafica)
-        self.act_pausa.blockSignals(False)
-        if not self._pausa_grafica:
-            self._refrescar_grafica(force=True)
+    def _on_bitacora_visibilidad(self, visible: bool):
+        if hasattr(self, "act_bitacora"):
+            self.act_bitacora.blockSignals(True)
+            self.act_bitacora.setChecked(visible)
+            self.act_bitacora.blockSignals(False)
 
-    def _limpiar_grafica(self):
-        for serie in self._series.values():
-            serie.clear()
-        self._puntos_visibles = []
+    def _refrescar_grafica(self, force: bool = False):
+        self.tab_telemetria.refrescar_grafica(force=force)
+
+    def _on_grafica_limpiada(self):
         self._min_sesion = None
         self._max_sesion = None
         self._humedad_anterior = None
-        self.cursor_texto.hide()
-        self.curva.setData([], [])
-        self.lbl_ultimo_dato.setText("Último dato: —")
         self.kpi_estabilidad.set_valor("—", "muestras en banda")
-        self._log_mensaje("Series de la gráfica limpiadas.", "SISTEMA", "info")
-        self._mostrar_toast("Gráfica limpiada", "info")
 
-    def _refrescar_grafica(self, force: bool = False):
-        if self._pausa_grafica and not force:
-            return
+    def _on_pausa_grafica_cambiada(self, activa: bool):
+        if hasattr(self, "act_pausa"):
+            self.act_pausa.blockSignals(True)
+            self.act_pausa.setChecked(activa)
+            self.act_pausa.blockSignals(False)
 
-        config = SERIES[self._serie_actual]
-        serie = self._series[self._serie_actual]
-        if not serie:
-            self.curva.setData([], [])
-            self._puntos_visibles = []
-            self.lbl_ultimo_dato.setText("Último dato: —")
-            return
+    def _seleccionar_estrategia_por_nombre(self, nombre: str):
+        idx = self.combo_estrategia.findText(nombre)
+        if idx >= 0:
+            self.combo_estrategia.setCurrentIndex(idx)
+        self._actualizar_panel_estrategias()
 
-        limite = time.time() - self._ventana_segundos
-        puntos = [(x, y) for x, y in serie if x >= limite]
-        if not puntos:
-            self.curva.setData([], [])
-            self._puntos_visibles = []
-            self.lbl_ultimo_dato.setText("Último dato: —")
-            return
-
-        xs: List[float] = []
-        ys: List[float] = []
-        anterior: Optional[float] = None
-        for x, y in puntos:
-            if anterior is not None and x - anterior > GAP_GRAFICA_S:
-                xs.append(x)
-                ys.append(float("nan"))
-            xs.append(x)
-            ys.append(y)
-            anterior = x
-
-        self.curva.setData(xs, ys, connect="finite")
-        self._puntos_visibles = [(x, y) for x, y in puntos if y == y]
-
-        if config["rango"] is not None:
-            minimo, maximo = config["rango"]
-            self.plot_widget.setYRange(minimo, maximo, padding=0.0)
-        else:
-            valores = [y for _, y in puntos]
-            minimo = min(valores)
-            maximo = max(valores)
-            margen = max(1.0, (maximo - minimo) * 0.15)
-            self.plot_widget.setYRange(minimo - margen, maximo + margen, padding=0.0)
-
-        ultimo_x, ultimo_y = puntos[-1]
-        self.lbl_ultimo_dato.setText(
-            f"Último dato {self._hora_local(ultimo_x, con_fecha=True)}: "
-            f"{ultimo_y:.1f} {config['unidad']}"
+    def _actualizar_panel_estrategias(self):
+        self.tab_estrategias.actualizar(
+            nombre_activa=self.combo_estrategia.currentText(),
+            humedad_actual=self._humedad_actual,
+            repositorio=self.repositorio,
         )
 
-    def _on_mouse_moved(self, pos: QtCore.QPointF):
-        if not hasattr(self, "plot_widget"):
-            return
-        if not self.plot_widget.sceneBoundingRect().contains(pos):
-            self.cursor_texto.hide()
-            return
-        if not self._puntos_visibles:
-            self.cursor_texto.hide()
-            return
+    def _on_tab_central_changed(self, index: int):
+        if index == 1 and self.agente_rag is not None and "CITAS RAG: 0" in self.lbl_agente_citas_badge.text():
+            self.tab_cognitiva.ejecutar_flujo_completo(registrar_log=False)
 
-        punto = self.plot_widget.plotItem.vb.mapSceneToView(pos)
-        x_cercano, y_cercano = min(
-            self._puntos_visibles, key=lambda p: abs(p[0] - punto.x())
-        )
-        config = SERIES[self._serie_actual]
-        self.cursor_texto.setText(
-            f"{self._hora_local(x_cercano)}  {y_cercano:.1f} {config['unidad']}"
-        )
-        self.cursor_texto.setPos(x_cercano, y_cercano)
-        self.cursor_texto.show()
+    def _obtener_estado_vivo_cognitivo(self) -> dict:
+        min_ultimo = 120.0
+        if self._ultimo_riego_sesion_dt is not None:
+            min_ultimo = max(0.0, (datetime.now() - self._ultimo_riego_sesion_dt).total_seconds() / 60.0)
+        elif self.repositorio is not None:
+            try:
+                min_ultimo = float(self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id))
+            except Exception:
+                min_ultimo = 120.0
+        return {
+            "humedad": self._humedad_actual if self._humedad_actual is not None else self.zona.theta_umbral_pct,
+            "temperatura": self._temperatura_actual,
+            "humedad_ambiente": self._humedad_ambiente_actual,
+            "min_desde_riego": min_ultimo,
+        }
 
-    def eventFilter(self, objeto, evento):
-        if (
-            hasattr(self, "plot_widget")
-            and objeto is self.plot_widget.viewport()
-            and evento.type() == QtCore.QEvent.Leave
-        ):
-            self.cursor_texto.hide()
-        return super().eventFilter(objeto, evento)
-
-    def _exportar_grafica_png(self):
-        ruta, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Exportar gráfica",
-            f"grafica_{datetime.now():%Y%m%d_%H%M%S}.png",
-            "Imagen PNG (*.png)",
+    def _inyectar_simulacion(self, hum_sim: float, temp_sim: float, hr_sim: float, calidad: str):
+        sim_virtual = getattr(self.controlador, "simulador_virtual", None)
+        if sim_virtual is not None:
+            sim_virtual.forzar_humedad_suelo(hum_sim)
+            sim_virtual.temperatura_actual = temp_sim
+            sim_virtual.humedad_ambiente_actual = hr_sim
+        self.actualizar_telemetria(
+            {
+                "timestamp": time.time(),
+                "humedad_suelo": hum_sim,
+                "temperatura": temp_sim,
+                "humedad_ambiente": hr_sim,
+                "bomba_activa": self.controlador.actuador.estado_actual,
+                "calidad": calidad,
+            }
         )
-        if not ruta:
-            return
+
+    def _ejecutar_pulso_hitl(self, duracion_segundos: int):
+        if self.controlador and getattr(self.controlador, "actuador", None):
+            self.controlador.actuador.activar(duracion_segundos)
+
+    def _obtener_o_crear_agente_rag(self):
+        if self.agente_rag is not None:
+            return self.agente_rag
+        if self.controlador and hasattr(self.controlador, "estrategia_activa"):
+            est = self.controlador.estrategia_activa
+            if getattr(est, "agente_predictivo", None) is not None:
+                self.agente_rag = est.agente_predictivo
+                return self.agente_rag
         try:
-            from pyqtgraph.exporters import ImageExporter
-
-            exportador = ImageExporter(self.plot_widget.plotItem)
-            exportador.parameters()["width"] = 1600
-            exportador.export(ruta)
-            self._mostrar_toast("Gráfica exportada", "ok")
+            self.agente_rag = construir_agente_predictivo_integrado(self.repositorio)
         except Exception as error:
-            QtWidgets.QMessageBox.warning(self, "Exportación fallida", str(error))
+            self._log_mensaje(f"No se pudo inicializar Agente RAG: {error}", "ERROR", "error")
+        return self.agente_rag
 
-    def _exportar_csv(self):
-        ruta, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Exportar serie",
-            f"serie_{self._serie_actual}_{datetime.now():%Y%m%d_%H%M%S}.csv",
-            "CSV (*.csv)",
-        )
-        if not ruta:
-            return
-        try:
-            import csv
+    # Wrappers de compatibilidad directa para llamadas de pruebas
+    def _on_consultar_rag_clicked(self):
+        self.tab_cognitiva.consultar_rag()
 
-            config = SERIES[self._serie_actual]
-            with open(ruta, "w", encoding="utf-8-sig", newline="") as archivo:
-                escritor = csv.writer(archivo, delimiter=";")
-                escritor.writerow(["fecha_hora_local", "valor", "unidad"])
-                for timestamp, valor in self._series[self._serie_actual]:
-                    escritor.writerow(
-                        [
-                            datetime.fromtimestamp(timestamp).isoformat(timespec="seconds"),
-                            f"{valor:.3f}",
-                            config["unidad"],
-                        ]
-                    )
-            self._mostrar_toast("Serie exportada a CSV", "ok")
-        except OSError as error:
-            QtWidgets.QMessageBox.warning(self, "Exportación fallida", str(error))
+    def _on_prescribir_riego_clicked(self):
+        self.tab_cognitiva.prescribir_riego()
 
+    def _on_auditar_formulas_clicked(self):
+        self.tab_cognitiva.auditar_formulas()
+
+    def _on_evaluar_rag_ahora_clicked(self):
+        self.tab_cognitiva.ejecutar_flujo_completo(registrar_log=True)
+
+    def _on_simular_escenario_clicked(self):
+        self.tab_cognitiva.simular_escenario()
+
+    def _on_aprobar_hitl_clicked(self):
+        self.tab_cognitiva.aprobar_hitl()
+
+    def _on_rechazar_hitl_clicked(self):
+        self.tab_cognitiva.rechazar_hitl()
+
+    # --- Ventana, menús y ciclo de vida ---
     def _toggle_pantalla_completa(self, activo: bool):
-        if activo:
-            self.showFullScreen()
-        else:
-            self.showNormal()
+        self.showFullScreen() if activo else self.showNormal()
 
     def _mostrar_atajos(self):
         QtWidgets.QMessageBox.information(
@@ -1527,8 +1068,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         )
 
     def closeEvent(self, evento: QtGui.QCloseEvent):
-        estado_riego = bool(self._estado_cache.get("estado_riego"))
-        if estado_riego:
+        if bool(self._estado_cache.get("estado_riego")):
             respuesta = QtWidgets.QMessageBox.question(
                 self,
                 "Riego activo",
@@ -1540,12 +1080,47 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
                 evento.ignore()
                 return
         self._guardar_preferencias()
+        for timer_attr in ("_timer_ui", "_timer_grafica", "_timer_kpi"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
         super().closeEvent(evento)
 
     def resizeEvent(self, evento: QtGui.QResizeEvent):
         super().resizeEvent(evento)
         if hasattr(self, "toast"):
             self.toast.reposicionar()
+
+
+def construir_agente_predictivo_integrado(repositorio: Optional[RepositorioOperativo] = None):
+    """Fábrica compartida que ensambla RAGEngine, ArnesHerramientas y AgenteGeminiPredictivo."""
+    from config import settings
+    from core.services import AnalisisHistorico
+    from infrastructure.persistence import RepositorioConocimiento
+    from intelligence import (
+        AgenteGeminiPredictivo,
+        ArnesHerramientasAgente,
+        ModeloTasaSecado,
+        OpenMeteoClient,
+        RAGEngine,
+    )
+
+    repo_op = repositorio or RepositorioOperativo(settings.DB_OPERATIVA_PATH)
+    repo_con = RepositorioConocimiento(settings.DB_CONOCIMIENTO_PATH)
+    rag = RAGEngine(repo_con)
+    rag.cargar_corpus_predeterminado()
+    arnes = ArnesHerramientasAgente(
+        rag_engine=rag,
+        analisis_historico=AnalisisHistorico(repo_op),
+        modelo_tasa_secado=ModeloTasaSecado(model_file_path=None),
+        weather_client=OpenMeteoClient(timeout_seconds=1.5),
+    )
+    return AgenteGeminiPredictivo(arnes_herramientas=arnes, repositorio_operativo=repo_op)
+
+
+def construir_estrategia_predictiva_integrada(repositorio=None):
+    """Construye la estrategia predictiva lista para conectar con la capa cognitiva."""
+    return EstrategiaPredictiva(agente_predictivo=construir_agente_predictivo_integrado(repositorio))
 
 
 def lanzar_panel_hmi(
@@ -1557,78 +1132,21 @@ def lanzar_panel_hmi(
     app = QtWidgets.QApplication.instance()
     if not app:
         app = QtWidgets.QApplication(sys.argv)
+
+    app.setQuitOnLastWindowClosed(False)
     try:
-        from .login import LoginDialog
+        from .components import LoginDialog
     except ImportError:
-        from presentation.hmi.login import LoginDialog
+        from presentation.hmi.components import LoginDialog
 
     if LoginDialog().exec() != QtWidgets.QDialog.Accepted:
         return 1
+
     ventana = IrrigationHMIMainWindow(
         controlador=controlador,
         bridge_senales=bridge_senales,
         repositorio=repositorio,
     )
     ventana.show()
+    app.setQuitOnLastWindowClosed(True)
     return app.exec()
-
-
-if __name__ == "__main__":
-    from config import settings
-    from core.models import Actuador, ZonaCultivo
-    from core.strategies import EstrategiaPredictiva
-    from infrastructure.persistence import RepositorioOperativo
-    from simulator.virtual_esp32 import VirtualESP32
-
-    repo = RepositorioOperativo(
-        db_path=settings.DB_OPERATIVA_PATH, enable_wal=settings.SQLITE_ENABLE_WAL
-    )
-
-    zona_demo = ZonaCultivo(
-        nombre_zona="Zona 1: Invernadero Ají Picante (Capsicum spp.)",
-        especie="Capsicum spp.",
-        humedad_critica_hc=42.0,
-        banda_optima_hmin=60.0,
-        banda_optima_hmax=75.0,
-
-        duracion_min_tmin=5,
-        duracion_max_tmax=30,
-        intervalo_min_delta_minutos=0.5,
-        caudal_bomba_q_ml_s=25.0,
-        zona_id="ZONA-01",
-    )
-    bomba_demo = Actuador(tipo="BOMBA_RIEGO", pin_hardware=26, actuador_id="ACT-BOMBA-01")
-    zona_demo.agregar_actuador(bomba_demo)
-    repo.guardar_o_actualizar_zona(zona_demo)
-
-    controlador_demo = ControladorRiego(
-        zona_cultivo=zona_demo,
-        actuador=bomba_demo,
-        estrategia_inicial=EstrategiaPredictiva(),
-        repositorio=repo,
-    )
-    controlador_demo.iniciar_sistema()
-    bridge_demo = TelemetriaSignalBridge(controlador_demo)
-
-    simulador = VirtualESP32(
-        nodo_id="ESP32-VIRTUAL-01",
-        zona_id="ZONA-01",
-        intervalo_muestreo_segundos=2.0,
-    )
-
-    def on_telemetria_llegada(data: dict):
-        controlador_demo.recibir_telemetria(data)
-        bridge_demo.emitir_telemetria(data)
-
-    simulador.on_telemetry_callback = on_telemetria_llegada
-    simulador.start()
-
-    codigo = lanzar_panel_hmi(controlador_demo, bridge_senales=bridge_demo, repositorio=repo)
-    simulador.stop()
-    sys.exit(codigo)
-
-def construir_estrategia_predictiva_integrada(repositorio=None):
-    from core.strategies import EstrategiaPredictiva
-    from intelligence.rag_engine import AgentePredictivoRAG
-    agente = AgentePredictivoRAG(repositorio=repositorio)
-    return EstrategiaPredictiva(callback_agente_rag=agente.formular_propuesta)

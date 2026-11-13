@@ -141,3 +141,60 @@ def test_manejo_de_fallo_telemetria(controlador_setup):
     # Restablecimiento al recibir una nueva lectura
     controlador.recibir_telemetria({"humedad_suelo": 52.0})
     assert controlador.estado == EstadoSistema.MODO_AUTOMATICO
+
+
+def test_controlador_gobernanza_hitl_callback():
+    """Verifica que el ControladorRiego propague tickets HITL a través de on_solicitud_hitl sin encender la bomba."""
+    zona = ZonaCultivo(
+        nombre_zona="Zona Pimenton HITL",
+        especie="Capsicum",
+        humedad_critica_hc=15.0,
+        duracion_min_tmin=5,
+        duracion_max_tmax=15,
+        caudal_bomba_q_ml_s=20.0,
+    )
+    bomba = Actuador(limite_seguridad_segundos=15)
+
+    tickets_capturados = []
+
+    def on_ticket(payload: dict):
+        tickets_capturados.append(payload)
+
+    class EstrategiaMockHITL:
+        tipo = "PREDICTIVA_MOCK_HITL"
+        def evaluar(self, ctx):
+            from core.strategies.base import DecisionRiego
+            return DecisionRiego(
+                requiere_riego=False,
+                duracion_segundos=12,
+                volumen_ml=240.0,
+                motivo="Alerta térmica extrema y sonda con sospecha de desacople",
+                estrategia="PREDICTIVA_RAG_HITL",
+                codigo_decision="NO_REGAR",
+                modo_ejecucion="REQUIERE_APROBACION_HUMANA",
+                ticket_hitl_id="HITL-TEST-99",
+                pulsos_fraccionados_s=(12.0,),
+                fragmentos_citados=("frag-1", "frag-2"),
+            )
+
+    controlador = ControladorRiego(
+        zona_cultivo=zona,
+        actuador=bomba,
+        estrategia_inicial=EstrategiaMockHITL(),
+        on_solicitud_hitl=on_ticket,
+    )
+    controlador.iniciar_sistema()
+
+    decision = controlador.recibir_telemetria({
+        "humedad_suelo": 15.5,
+        "calidad": "ADVERTENCIA",
+        "temperatura": 34.0,
+    })
+
+    assert decision.requiere_riego is False
+    assert decision.modo_ejecucion == "REQUIERE_APROBACION_HUMANA"
+    assert bomba.estado_actual is False  # La bomba NO se activa autónomamente
+    assert len(tickets_capturados) == 1
+    assert tickets_capturados[0]["ticket_id"] == "HITL-TEST-99"
+    assert tickets_capturados[0]["duracion_segundos"] == 12
+

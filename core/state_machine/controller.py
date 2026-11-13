@@ -42,7 +42,8 @@ class ControladorRiego:
         estrategia: Optional[EstrategiaRiego] = None,
         repositorio: Optional[Any] = None,
         filtro_edafolico: Optional[Any] = None,
-        habilitar_filtro: bool = False
+        habilitar_filtro: bool = False,
+        on_solicitud_hitl: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.zona = zona_cultivo or zona
         if not self.zona:
@@ -57,6 +58,7 @@ class ControladorRiego:
         )
         self.on_estado_changed = on_estado_changed
         self.on_evento_riego = on_evento_riego
+        self.on_solicitud_hitl = on_solicitud_hitl
         self.repositorio = repositorio
         self.habilitar_filtro = habilitar_filtro or (filtro_edafolico is not None)
         self.filtro_edafolico = filtro_edafolico
@@ -281,7 +283,17 @@ class ControladorRiego:
         if "temperatura" in telemetria:
             self.ultimo_temp = float(telemetria["temperatura"])
 
-        hum_suelo_in = float(telemetria.get("humedad_suelo", 50.0))
+        if "humedad_suelo" not in telemetria and ("adc" in telemetria or "humedad_suelo_cruda" in telemetria):
+            try:
+                from config import settings
+                from core.services.agro_formulas import adc_a_theta
+                adc_val = float(telemetria.get("adc", telemetria.get("humedad_suelo_cruda", 2400.0)))
+                hum_suelo_in = adc_a_theta(adc_val, settings.CALIB_R_SECO_RS, settings.CALIB_R_AGUA_RH)
+                telemetria["humedad_suelo"] = hum_suelo_in
+            except Exception:
+                hum_suelo_in = 50.0
+        else:
+            hum_suelo_in = float(telemetria.get("humedad_suelo", 50.0))
         self.ultimo_hum_suelo_raw = hum_suelo_in
 
         # Filtrado digital si está habilitado y la lectura no viene previamente filtrada
@@ -320,6 +332,67 @@ class ControladorRiego:
             except Exception as e:
                 logger.debug(f"No se pudo estimar tasa de desecación desde repositorio: {e}")
 
+        diag_en_vivo = telemetria.get("diagnostico")
+        if diag_en_vivo is None and (getattr(self.zona, "theta_fc", 1.0) <= 0.35 or self.zona.h_max <= 25.0):
+            try:
+                from core.services.agro_formulas import (
+                    LAT_CARTAGENA,
+                    calcular_tiempo_al_umbral_h,
+                    et0_hargreaves,
+                    etc_cultivo,
+                    ra_mm,
+                    tasa_secado_media_pct_h,
+                    vpd_kpa,
+                )
+                lux_real = luz * 25000.0 if luz <= 1.5 else luz
+                etapa_obj = obtener_etapa(self.zona.especie, self.zona.etapa_fenologica)
+                kc_val = etapa_obj.kc(self.zona.avance_etapa)
+                dr = self.zona.dr_mm(hum_suelo)
+                taw = self.zona.taw_mm
+                raw = self.zona.raw_mm
+                ia = min(1.0, max(0.0, dr / taw)) if taw > 0 else 0.0
+                vpd = vpd_kpa(temp, hum_amb)
+                ahora_utc = datetime.now(timezone.utc)
+                min_ultimo = (
+                    self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id)
+                    if self.repositorio
+                    else 999999.0
+                )
+                ra = ra_mm(LAT_CARTAGENA, ahora_utc.timetuple().tm_yday)
+                et0 = et0_hargreaves(max(temp, 30.0), min(temp - 6.0, 24.0), ra, self.zona.k_cubierta)
+                etc = etc_cultivo(kc_val, et0)
+                tasa_media = tasa_secado_media_pct_h(etc, self.zona.zr_m)
+                t_umbral_h = calcular_tiempo_al_umbral_h(
+                    hum_suelo, self.zona.theta_umbral_pct, tasa_desecacion or tasa_media
+                )
+                res_vivo = {
+                    "valida_suelo": True,
+                    "valida_aire": True,
+                    "valida_luz": True,
+                    "luz_saturada": lux_real >= 120000.0,
+                    "calidad": str(telemetria.get("calidad", "OK")),
+                    "theta": hum_suelo,
+                    "dr_mm": dr,
+                    "ia": ia,
+                    "theta_umbral": self.zona.theta_umbral_pct,
+                    "taw_mm": taw,
+                    "raw_mm": raw,
+                    "estado_suelo": self.zona.estado_suelo(hum_suelo),
+                    "temp": temp,
+                    "hr": hum_amb,
+                    "lux": lux_real,
+                    "vpd": vpd,
+                    "et0": et0,
+                    "etc": etc,
+                    "kc": kc_val,
+                    "t_umbral_h": t_umbral_h,
+                    "min_desde_riego": float(min_ultimo),
+                }
+                diag_en_vivo = diagnosticar(self.zona, etapa_obj, self.zona.avance_etapa, res_vivo)
+                self.ultimo_diagnostico = diag_en_vivo
+            except Exception as e:
+                logger.debug(f"No se pudo autocalcular diagnóstico determinista en vivo: {e}")
+
         contexto = ContextoEvaluacion(
             humedad_suelo=hum_suelo,
             temperatura=temp,
@@ -328,10 +401,31 @@ class ControladorRiego:
             hora_actual=datetime.now(timezone.utc),
             tasa_desecacion_estimada=tasa_desecacion,
             calidad_lectura=str(telemetria.get("calidad", "OK")),
-            diagnostico=telemetria.get("diagnostico", self.ultimo_diagnostico),
+            diagnostico=diag_en_vivo,
         )
 
         decision = self.estrategia_activa.evaluar(contexto)
+
+        # Gobernanza Human-In-The-Loop (HITL): Si se requiere confirmación humana del operador
+        if (
+            getattr(decision, "modo_ejecucion", "AUTONOMO") == "REQUIERE_APROBACION_HUMANA"
+            and getattr(decision, "ticket_hitl_id", None)
+        ):
+            logger.warning(
+                f"[FSM] Decisión Nivel 3 en modo HITL retenida ({decision.ticket_hitl_id}): {decision.motivo}"
+            )
+            if self.on_solicitud_hitl:
+                try:
+                    self.on_solicitud_hitl({
+                        "ticket_id": decision.ticket_hitl_id,
+                        "motivo": decision.motivo,
+                        "duracion_segundos": decision.duracion_segundos,
+                        "volumen_ml": decision.volumen_ml,
+                        "pulsos_fraccionados_s": list(getattr(decision, "pulsos_fraccionados_s", ())),
+                        "fragmentos_citados": list(getattr(decision, "fragmentos_citados", ())),
+                    })
+                except Exception as e:
+                    logger.error(f"Error notificando callback on_solicitud_hitl: {e}")
 
         if decision.requiere_riego:
             # Validación determinista con la zona (incluye bloqueo de saturación si aplica)

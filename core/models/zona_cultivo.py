@@ -129,21 +129,27 @@ class ZonaCultivo:
         self.theta_sat_pct: float = float(theta_sat_pct)
         taw_pct = (self.theta_fc - self.theta_wp) * 100.0
         umbral_calc = self.theta_umbral_pct
-        self.lim_muy_bueno_pct: float = (
-            float(lim_muy_bueno_pct)
-            if lim_muy_bueno_pct is not None
-            else round(self.theta_fc * 100.0 - 0.70 * self.p * taw_pct, 4)
-        )
-        self.lim_estandar_inf_pct: float = (
-            float(lim_estandar_inf_pct)
-            if lim_estandar_inf_pct is not None
-            else round(umbral_calc - 0.05 * taw_pct, 4)
-        )
-        self.lim_critico_pct: float = (
-            float(lim_critico_pct)
-            if lim_critico_pct is not None
-            else round((self.theta_wp * 100.0) + 0.25 * taw_pct, 4)
-        )
+
+        if lim_muy_bueno_pct is not None:
+            self.lim_muy_bueno_pct = float(lim_muy_bueno_pct)
+        elif banda_optima_hmax is not None and float(banda_optima_hmax) > 25.0:
+            self.lim_muy_bueno_pct = float(banda_optima_hmax)
+        else:
+            self.lim_muy_bueno_pct = round(self.theta_fc * 100.0 - 0.70 * self.p * taw_pct, 4)
+
+        if lim_estandar_inf_pct is not None:
+            self.lim_estandar_inf_pct = float(lim_estandar_inf_pct)
+        elif banda_optima_hmin is not None and float(banda_optima_hmin) > 25.0:
+            self.lim_estandar_inf_pct = float(banda_optima_hmin)
+        else:
+            self.lim_estandar_inf_pct = round(umbral_calc - 0.05 * taw_pct, 4)
+
+        if lim_critico_pct is not None:
+            self.lim_critico_pct = float(lim_critico_pct)
+        elif humedad_critica_hc is not None and float(humedad_critica_hc) > 25.0:
+            self.lim_critico_pct = float(humedad_critica_hc)
+        else:
+            self.lim_critico_pct = round((self.theta_wp * 100.0) + 0.25 * taw_pct, 4)
         self.vpd_optimo: Tuple[float, float] = vpd_optimo or ((0.60, 1.00) if es_ocimum else (0.80, 1.20))
 
         # Etapa fenológica y coeficientes Kc
