@@ -78,7 +78,7 @@ class VirtualESP32:
         accion = comando_payload.get("accion", "").upper()
         duracion = int(comando_payload.get("duracion_segundos", 10))
 
-        if accion == "ACTIVAR_RIEGO":
+        if accion in ("ACTIVAR_RIEGO", "REGAR"):
             if self.fallo_bomba_inducido:
                 logger.warning("Comando recibido pero la bomba presenta un fallo inducido.")
                 return {"estado": "ERROR", "motivo": "FALLO_MECANICO_BOMBA"}
@@ -97,6 +97,12 @@ class VirtualESP32:
         elif accion == "CALIBRAR":
             logger.info("Simulación de calibración de sensores completada.")
             return {"estado": "OK", "mensaje": "CALIBRACION_EXITOSA"}
+
+        elif accion == "REINICIAR":
+            self.bomba_activa = False
+            self.segundos_riego_restantes = 0
+            logger.info("Simulación de reinicio de nodo ESP32 completada.")
+            return {"estado": "OK", "mensaje": "REINICIO_EXITOSO"}
 
         return {"estado": "ERROR", "motivo": f"COMANDO_DESCONOCIDO: {accion}"}
 

@@ -92,8 +92,8 @@ class MqttCommunicationManager:
             self._conectado = True
             logger.info("Conexión MQTT establecida exitosamente.")
             for t in self.topics:
-                client.subscribe(t)
-                logger.info(f"Suscrito a tópico MQTT: {t}")
+                client.subscribe(t, qos=1)
+                logger.info(f"Suscrito a tópico MQTT (QoS 1): {t}")
         else:
             logger.error(f"Fallo de conexión MQTT. Código de retorno: {rc}")
 
@@ -118,10 +118,16 @@ class MqttCommunicationManager:
 
         # Caso 1: Formato compacto (Código 1, Sección 10.1: {"zona_id": 1, "sensor": "humedad_suelo", "valor": 41.8, "unidad": "%"})
         if "sensor" in data and "valor" in data:
-            zona_id = str(data.get("zona_id", "ZONA-01"))
-            tipo_sensor = str(data["sensor"]).lower()
-            valor = float(data["valor"])
-            unidad = str(data.get("unidad", "%"))
+            try:
+                esquema = TelemetriaCompactaSchema.model_validate(data)
+            except Exception as e:
+                logger.warning(f"Lectura compacta rechazada por esquema Pydantic: {e}")
+                return
+
+            zona_id = str(esquema.zona_id)
+            tipo_sensor = str(esquema.sensor).lower()
+            valor = float(esquema.valor)
+            unidad = str(esquema.unidad or "%")
 
             lectura = LecturaSensor(
                 sensor_id=f"{tipo_sensor}-{zona_id}",
@@ -142,22 +148,29 @@ class MqttCommunicationManager:
 
         # Caso 2: Formato agrupado (del simulador o concentrador)
         elif "humedad_suelo" in data or "temperatura" in data:
-            zona_id = str(data.get("zona_id", "ZONA-01"))
-            nodo_id = str(data.get("nodo_id", "ESP32-DEV"))
+            try:
+                esquema_agr = TelemetriaAgrupadaSchema.model_validate(data)
+            except Exception as e:
+                logger.warning(f"Lectura agrupada rechazada por esquema Pydantic: {e}")
+                return
+
+            zona_id = str(esquema_agr.zona_id)
+            nodo_id = str(esquema_agr.nodo_id)
 
             mapeo_variables = [
                 ("humedad_suelo", "%"),
                 ("temperatura", "°C"),
                 ("humedad_ambiente", "%"),
-                ("luminosidad", "relativa")
+                ("luminosidad", str(data.get("unidad_luminosidad", "lx")))
             ]
 
             for var, un in mapeo_variables:
-                if var in data and data[var] is not None:
+                val_campo = getattr(esquema_agr, var, None)
+                if val_campo is not None:
                     lec = LecturaSensor(
                         sensor_id=f"{var}-{nodo_id}",
                         tipo_variable=var,
-                        valor=float(data[var]),
+                        valor=float(val_campo),
                         unidad_medida=un,
                         fecha_hora=ahora_utc
                     )

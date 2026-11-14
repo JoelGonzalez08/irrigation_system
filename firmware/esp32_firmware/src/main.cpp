@@ -158,6 +158,7 @@ void realizarMuestreoYPublicar() {
     docCompacto["sensor"] = "humedad_suelo";
     docCompacto["valor"] = round(humedadSuelo * 10.0) / 10.0;
     docCompacto["unidad"] = "%";
+    docCompacto["adc"] = adcRawSuelo;
 
     char bufferMqtt[256];
     serializeJson(docCompacto, bufferMqtt);
@@ -171,17 +172,18 @@ void realizarMuestreoYPublicar() {
     Serial.println(bufferMqtt);
 
     // 5. Publicar paquete agrupado complementario
-    StaticJsonDocument<300> docAgrupado;
+    StaticJsonDocument<320> docAgrupado;
     docAgrupado["nodo_id"] = NODO_ID;
     docAgrupado["zona_id"] = ZONA_ID;
     docAgrupado["temperatura"] = round(temp * 10.0) / 10.0;
     docAgrupado["humedad_ambiente"] = round(humAmbiente * 10.0) / 10.0;
     docAgrupado["humedad_suelo"] = round(humedadSuelo * 10.0) / 10.0;
+    docAgrupado["adc"] = adcRawSuelo;
     docAgrupado["luminosidad"] = round(luzNormalizada * 100.0) / 100.0;
     docAgrupado["bomba_activa"] = bombaActiva;
     docAgrupado["rssi_dbm"] = WiFi.RSSI();
 
-    char bufferAgrupado[300];
+    char bufferAgrupado[320];
     serializeJson(docAgrupado, bufferAgrupado);
     Serial.println(bufferAgrupado); // Espejo agrupado multivariable por Serial USB
     if (mqttClient.connected()) {
@@ -211,10 +213,15 @@ void procesarComando(const String& jsonComando) {
     String accion = doc["accion"] | "";
     unsigned int duracion = doc["duracion_segundos"] | 10;
 
-    if (accion.equalsIgnoreCase("ACTIVAR_RIEGO")) {
+    if (accion.equalsIgnoreCase("ACTIVAR_RIEGO") || accion.equalsIgnoreCase("REGAR")) {
         encenderBomba(duracion);
     } else if (accion.equalsIgnoreCase("DETENER_RIEGO")) {
         apagarBomba();
+    } else if (accion.equalsIgnoreCase("CALIBRAR")) {
+        realizarMuestreoYPublicar();
+    } else if (accion.equalsIgnoreCase("REINICIAR")) {
+        apagarBomba();
+        ESP.restart();
     }
 }
 

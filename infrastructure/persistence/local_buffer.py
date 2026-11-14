@@ -42,6 +42,14 @@ class LocalBuffer:
         with self._lock:
             return len(self._cola_lecturas) + len(self._cola_eventos)
 
+    def contar_pendientes(self) -> int:
+        """Alias compatible con M2MBridge para consultar la cantidad de registros pendientes."""
+        return self.total_elementos
+
+    def sincronizar_con_repositorio(self, repositorio_operativo) -> Tuple[int, int]:
+        """Alias compatible con M2MBridge para vaciar el buffer local hacia el repositorio operativo."""
+        return self.flush(repositorio_operativo)
+
     def flush(self, repositorio_operativo) -> Tuple[int, int]:
         """Intenta vaciar las lecturas y eventos acumulados hacia la base de datos operativa.
         

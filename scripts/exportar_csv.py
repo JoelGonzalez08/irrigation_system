@@ -22,7 +22,7 @@ def exportar_telemetria_csv(db_path: str = None, salida_csv: str = "data/telemet
     # 1. Exportar lecturas de sensores
     cursor.execute("""
         SELECT fecha_hora, zona_id, sensor_id, tipo_variable, valor, unidad_medida
-        FROM lecturas_sensores
+        FROM lecturas_sensor
         ORDER BY fecha_hora ASC
     """)
     filas = cursor.fetchall()
@@ -38,14 +38,14 @@ def exportar_telemetria_csv(db_path: str = None, salida_csv: str = "data/telemet
     # 2. Exportar eventos de riego
     salida_eventos = salida_csv.replace(".csv", "_eventos_riego.csv")
     cursor.execute("""
-        SELECT fecha_hora, zona_id, duracion_segundos, volumen_ml, origen, exito
+        SELECT fecha_hora, zona_id, duracion_segundos, volumen_ml, origen, exitoso, COALESCE(motivo, '')
         FROM eventos_riego
         ORDER BY fecha_hora ASC
     """)
     filas_eventos = cursor.fetchall()
     with open(salida_eventos, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["fecha_hora", "zona_id", "duracion_segundos", "volumen_ml", "origen", "exito"])
+        writer.writerow(["fecha_hora", "zona_id", "duracion_segundos", "volumen_ml", "origen", "exitoso", "motivo"])
         writer.writerows(filas_eventos)
 
     print(f"[OK] Exportados {len(filas_eventos)} eventos de riego a: {salida_eventos}")

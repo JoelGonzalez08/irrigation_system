@@ -128,6 +128,11 @@ class M2MBridge:
         except Exception as e:
             logger.error(f"Fallo de SQLite al guardar lectura ({e}). Encolando en buffer local.")
             self.buffer.encolar_lectura(lectura_a_guardar, zona_id=zona_id)
+            if hasattr(self.controlador, "registrar_fallo_persistencia"):
+                try:
+                    self.controlador.registrar_fallo_persistencia(str(e))
+                except Exception:
+                    pass
 
         # 2. Reenviar al ControladorRiego (Paso 7: Decisión y FSM)
         telemetria_dict = {
@@ -144,7 +149,9 @@ class M2MBridge:
         estado_zona = self._ultimo_estado_telemetria.setdefault(zona_id, {"zona_id": zona_id})
         estado_zona.update(telemetria_dict)
 
-        self.controlador.recibir_telemetria(telemetria_dict)
+        # Solo disparar la máquina de estados cuando exista una medición real de humedad de suelo en la zona
+        if "humedad_suelo" in estado_zona:
+            self.controlador.recibir_telemetria(dict(estado_zona))
 
     def _handle_evento_riego(self, evento: EventoRiego):
         """Persiste el evento generado por el Controlador en la base operativa o encolado."""
@@ -154,6 +161,11 @@ class M2MBridge:
         except Exception as e:
             logger.error(f"[M2MBridge] Fallo persistiendo evento ({e}). Encolando en buffer local.")
             self.buffer.encolar_evento(evento)
+            if hasattr(self.controlador, "registrar_fallo_persistencia"):
+                try:
+                    self.controlador.registrar_fallo_persistencia(str(e))
+                except Exception:
+                    pass
 
     def _handle_watchdog_timeout(self):
         """Maneja la contingencia ante pérdida prolongada de telemetría."""
