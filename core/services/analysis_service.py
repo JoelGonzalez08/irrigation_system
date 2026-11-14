@@ -20,7 +20,12 @@ class AnalisisHistorico:
     def __init__(self, repositorio: RepositorioOperativo):
         self.repositorio = repositorio
 
-    def obtener_dataframe_zona(self, zona_id: str, limite: int = 2000) -> pd.DataFrame:
+    def obtener_dataframe_zona(
+        self,
+        zona_id: str,
+        limite: int = 2000,
+        aggfunc: str = "median",
+    ) -> pd.DataFrame:
         """Carga las lecturas de una zona desde SQLite y construye un DataFrame temporal estructurado."""
         lecturas_raw = self.repositorio.obtener_historico_zona(zona_id, limite=limite)
         if not lecturas_raw:
@@ -33,7 +38,7 @@ class AnalisisHistorico:
             index="fecha_hora",
             columns="tipo_variable",
             values="valor",
-            aggfunc="mean"
+            aggfunc=aggfunc,
         ).sort_index()
 
         return df_pivot
@@ -42,15 +47,18 @@ class AnalisisHistorico:
         self,
         zona_id: str,
         freq: str = "10min",
-        ventana_exclusion_riego_min: int = 30
+        ventana_exclusion_riego_min: int = 30,
+        aggfunc: str = "median",
     ) -> pd.DataFrame:
-        """Remuestrea a intervalos regulares (10 min) y excluye ventanas distorsionadas por riego (Sección 10.3)."""
-        df = self.obtener_dataframe_zona(zona_id)
+        """Remuestrea a intervalos regulares (10 min por mediana según Etapa E4) y excluye ventanas distorsionadas por riego."""
+        df = self.obtener_dataframe_zona(zona_id, aggfunc=aggfunc)
         if df.empty or len(df) < 3:
             return pd.DataFrame()
 
-        # 1. Remuestreo a 10 minutos promediando lecturas
-        df_resampled = df.resample(freq).mean().interpolate(method="time")
+        # 1. Remuestreo a 10 minutos aplicando mediana (Etapa E4) o media e interpolación temporal
+        resampler = df.resample(freq)
+        df_agg = resampler.median() if aggfunc == "median" else resampler.mean()
+        df_resampled = df_agg.interpolate(method="time")
 
         # 2. Recuperar eventos de riego para identificar y excluir ventanas de perturbación
         eventos = self.repositorio.obtener_eventos_riego(zona_id, limite=200)
@@ -97,6 +105,70 @@ class AnalisisHistorico:
         r_hat = -tasa_variacion if tasa_variacion < 0 else 0.0
         return round(float(r_hat), 3)
 
+    def calcular_tendencias_multiventana(
+        self,
+        zona_id: str,
+        ventanas_horas: Tuple[float, ...] = (1.0, 3.0, 6.0),
+    ) -> Dict[str, Dict[str, Optional[float]]]:
+        """Etapa E6: Calcula pendientes OLS d(theta)/dt y coeficiente R^2 en ventanas de 1h, 3h y 6h."""
+        df = self.preparar_series_remuestreadas(zona_id)
+        resultado: Dict[str, Dict[str, Optional[float]]] = {}
+        if df.empty or "humedad_suelo" not in df.columns or len(df) < 2:
+            for vh in ventanas_horas:
+                clave = f"{int(vh)}h" if float(vh).is_integer() else f"{vh}h"
+                resultado[clave] = {
+                    "pendiente_pct_h": None,
+                    "tasa_secado_r_hat": None,
+                    "r2": None,
+                    "n_muestras": 0,
+                }
+            return resultado
+
+        ahora = df.index[-1]
+        for vh in ventanas_horas:
+            clave = f"{int(vh)}h" if float(vh).is_integer() else f"{vh}h"
+            inicio = ahora - pd.Timedelta(hours=float(vh))
+            sub = df[df.index >= inicio]["humedad_suelo"].dropna()
+            n = len(sub)
+            if n < 2:
+                resultado[clave] = {
+                    "pendiente_pct_h": None,
+                    "tasa_secado_r_hat": None,
+                    "r2": None,
+                    "n_muestras": n,
+                }
+                continue
+
+            t_horas = np.array([(ts - sub.index[0]).total_seconds() / 3600.0 for ts in sub.index], dtype=float)
+            y_vals = sub.values.astype(float)
+            span_h = float(t_horas[-1] - t_horas[0])
+            if span_h <= 0.05:
+                resultado[clave] = {
+                    "pendiente_pct_h": None,
+                    "tasa_secado_r_hat": None,
+                    "r2": None,
+                    "n_muestras": n,
+                }
+                continue
+
+            t_mean = float(np.mean(t_horas))
+            y_mean = float(np.mean(y_vals))
+            ss_tt = float(np.sum((t_horas - t_mean) ** 2))
+            ss_ty = float(np.sum((t_horas - t_mean) * (y_vals - y_mean)))
+            ss_yy = float(np.sum((y_vals - y_mean) ** 2))
+
+            pendiente = ss_ty / ss_tt if ss_tt > 1e-12 else 0.0
+            r2 = (ss_ty ** 2) / (ss_tt * ss_yy) if (ss_tt > 1e-12 and ss_yy > 1e-12) else 1.0
+            r_hat = max(0.0, -pendiente)
+            resultado[clave] = {
+                "pendiente_pct_h": round(float(pendiente), 4),
+                "tasa_secado_r_hat": round(float(r_hat), 4),
+                "r2": round(float(max(0.0, min(1.0, r2))), 4),
+                "n_muestras": n,
+            }
+
+        return resultado
+
     def calcular_indicador_estabilidad(self, zona: ZonaCultivo) -> float:
         """Calcula el indicador formal de estabilidad hídrica E (Ecuación 5).
         
@@ -131,11 +203,12 @@ class AnalisisHistorico:
         if df.empty or len(df) < 7:  # Mínimo 1 hora de muestras de 10 min
             return pd.DataFrame()
 
-        # Requerir columnas esenciales
-        columnas_necesarias = ["humedad_suelo", "temperatura", "luminosidad"]
-        for col in columnas_necesarias:
+        # Requerir columna esencial humedad_suelo sin inventar valores ficticios
+        if "humedad_suelo" not in df.columns or df["humedad_suelo"].dropna().empty:
+            return pd.DataFrame()
+        for col in ("temperatura", "luminosidad"):
             if col not in df.columns:
-                df[col] = 25.0 if col == "temperatura" else (0.5 if col == "luminosidad" else 50.0)
+                df[col] = 25.0 if col == "temperatura" else 0.5
 
         data = df.copy()
 

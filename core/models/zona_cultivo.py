@@ -92,6 +92,7 @@ class ZonaCultivo:
         eficiencia_riego_eta: Optional[float] = None,
         volumen_sustrato_litros: Optional[float] = None,
         humedad_objetivo_theta: Optional[float] = None,
+        v_max_diario_ml: float = 2000.0,
     ):
         self.id: UUID = uuid4()
         self.zona_id: str = zona_id or f"ZONA-{str(self.id)[:8]}"
@@ -102,6 +103,7 @@ class ZonaCultivo:
             if especie in ("Capsicum", "Ocimum", "Ají", "Aji", "Albahaca")
             else especie
         )
+        self.v_max_diario_ml: float = float(v_max_diario_ml)
 
         es_ocimum = normalizar_especie(especie) == "Ocimum"
 
@@ -302,6 +304,7 @@ class ZonaCultivo:
             "velocidad_infiltracion_ib_mm_h": self.ib_mm_h,
             "volumen_sustrato_litros": self.volumen_sustrato_l,
             "humedad_objetivo_theta": self.theta_target,
+            "v_max_diario_ml": self.v_max_diario_ml,
         }
         params.update(cambios)
         return ZonaCultivo(**params)
@@ -316,6 +319,33 @@ class ZonaCultivo:
     def agregar_actuador(self, actuador: Actuador):
         """Asocia un actuador de riego a esta zona de cultivo."""
         self.actuadores[actuador.actuador_id] = actuador
+
+    def evaluar_condicion_hidrica(self, humedad_actual: Optional[float] = None) -> str:
+        """Evalúa la condición hídrica de la zona según el Diagrama de Clases UML."""
+        hum = humedad_actual if humedad_actual is not None else self.obtener_humedad_promedio()
+        if hum is None:
+            return "SIN_DATO"
+        return self.estado_suelo(hum)
+
+    def evaluarCondicionHidrica(self, humedad_actual: Optional[float] = None) -> str:
+        """Alias camelCase conforme al Diagrama de Clases UML."""
+        return self.evaluar_condicion_hidrica(humedad_actual=humedad_actual)
+
+    def obtener_humedad_promedio(self) -> Optional[float]:
+        """Calcula la humedad promedio de las sondas de suelo asociadas a la zona (UML)."""
+        valores: List[float] = []
+        for s in self.sensores.values():
+            if getattr(s, "tipo", "") == "humedad_suelo":
+                val = s.obtener_ultima_lectura()
+                if val is not None:
+                    valores.append(float(val))
+        if not valores:
+            return None
+        return round(sum(valores) / len(valores), 2)
+
+    def obtenerHumedadPromedio(self) -> Optional[float]:
+        """Alias camelCase conforme al Diagrama de Clases UML."""
+        return self.obtener_humedad_promedio()
 
     def esta_en_saturacion(self, humedad_actual: float) -> bool:
         """Bloqueo determinista: determina si theta_actual > theta_sat_pct (40.0%)."""
@@ -400,13 +430,14 @@ class ZonaCultivo:
         self,
         duracion_segundos: float,
         ahora: Optional[datetime] = None,
-        humedad_actual: Optional[float] = None
+        humedad_actual: Optional[float] = None,
+        volumen_acumulado_hoy_ml: Optional[float] = None,
     ) -> Tuple[bool, str]:
-        """Validaciones deterministas obligatorias (Sección 6):
+        """Validaciones deterministas obligatorias (Sección 6 y etapa E12):
         1. Bloqueo por saturación si humedad_actual > theta_sat_pct (40.0%)
-        2. No regar si humedad_actual >= lim_muy_bueno_pct cuando se provee humedad_actual
-        3. t_min <= duracion <= t_max
-        4. delta_minutos >= delta_min
+        2. t_min <= duracion <= t_max
+        3. delta_minutos >= delta_min
+        4. Tope volumétrico diario: V_acum_hoy + V_propuesto <= V_max_diario (E12)
         """
         if humedad_actual is not None and self.esta_en_saturacion(humedad_actual):
             return False, f"Bloqueo por saturación: humedad actual ({humedad_actual:.1f}%) > {self.theta_sat_pct:.1f}%."
@@ -421,6 +452,15 @@ class ZonaCultivo:
                 f"Intervalo mínimo no cumplido: han pasado {min_trans:.1f}m desde el último riego "
                 f"(mínimo {self.delta_min_minutos}m)."
             )
+
+        if volumen_acumulado_hoy_ml is not None:
+            vol_propuesto = self.calcular_volumen(duracion_segundos)
+            if (float(volumen_acumulado_hoy_ml) + vol_propuesto) > self.v_max_diario_ml:
+                return (
+                    False,
+                    f"Tope volumétrico diario excedido: acumulado hoy ({volumen_acumulado_hoy_ml:.1f} mL) + "
+                    f"propuesto ({vol_propuesto:.1f} mL) > V_max_diario ({self.v_max_diario_ml:.1f} mL)."
+                )
 
         return True, ""
 

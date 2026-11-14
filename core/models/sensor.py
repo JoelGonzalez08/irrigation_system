@@ -32,6 +32,22 @@ class Sensor(ABC):
         """Retorna el valor de la última lectura o None si no hay registros."""
         return self.ultima_lectura.valor if self.ultima_lectura else None
 
+    def leer_valor(self, valor_crudo: Optional[float] = None) -> float:
+        """Lee y procesa un valor crudo (o retorna la última lectura calibrada si no se provee)."""
+        if valor_crudo is not None:
+            return self.registrar_lectura(valor_crudo).valor
+        if self.ultima_lectura is not None:
+            return self.ultima_lectura.valor
+        return 0.0
+
+    def leerValor(self, valor_crudo: Optional[float] = None) -> float:
+        """Alias camelCase conforme al Diagrama de Clases UML."""
+        return self.leer_valor(valor_crudo=valor_crudo)
+
+    def calibrar(self, nuevo_offset: float) -> None:
+        """Actualiza el offset de calibración del sensor."""
+        self.calibracion_offset = float(nuevo_offset)
+
     @abstractmethod
     def procesar_valor(self, valor_crudo: float) -> float:
         """Aplica lógica o curvas de calibración específicas del tipo de sensor."""

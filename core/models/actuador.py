@@ -64,3 +64,11 @@ class Actuador:
         self.duracion_programada = 0
         logger.info(f"Actuador {self.actuador_id} apagado.")
         return True
+
+    def obtener_estado(self) -> bool:
+        """Retorna el estado operativo actual del actuador (True=Activo, False=Inactivo)."""
+        return self.estado_actual
+
+    def obtenerEstado(self) -> bool:
+        """Alias camelCase conforme al Diagrama de Clases UML."""
+        return self.obtener_estado()
