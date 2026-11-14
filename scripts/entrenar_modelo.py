@@ -1,6 +1,6 @@
 r"""Script utilitario para entrenar y evaluar el Modelo Numérico de Secado (Gradient Boosting).
 Ejecución:
-    .venv\Scripts\python entrenar_modelo.py
+    .venv\Scripts\python scripts/entrenar_modelo.py
 """
 import math
 import os
@@ -8,7 +8,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 # Asegurar path del proyecto
-sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from config import settings
 from core.models import EventoRiego, LecturaSensor, ZonaCultivo

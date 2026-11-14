@@ -514,6 +514,30 @@ class RepositorioConocimiento:
         finally:
             conn.close()
 
+    def guardar_embeddings_batch(self, fragmentos: List[Dict[str, Any]], vectores: List[List[float]], modelo: str):
+        """Almacena en lote todos los vectores embedding en una única transacción SQLite."""
+        import struct
+        sql = """
+        INSERT INTO embedding (id, fragmento_id, modelo, dimension, vector_blob)
+        VALUES (?, ?, ?, ?, ?);
+        """
+        datos = [
+            (
+                str(uuid4()),
+                frag["id"],
+                modelo,
+                len(vec),
+                struct.pack(f"{len(vec)}f", *vec),
+            )
+            for frag, vec in zip(fragmentos, vectores)
+        ]
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.executemany(sql, datos)
+        finally:
+            conn.close()
+
     def obtener_todos_los_fragmentos(self) -> List[Dict[str, Any]]:
         """Recupera todos los fragmentos con su metadata y contenido para el buscador RAG."""
         sql = """

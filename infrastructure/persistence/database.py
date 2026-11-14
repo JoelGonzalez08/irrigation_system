@@ -115,19 +115,23 @@ CREATE TABLE IF NOT EXISTS embedding (
 class DatabaseManager:
     """Administrador de conexiones SQLite optimizadas con soporte WAL."""
 
+    _wal_configured_paths: set = set()
+
     @staticmethod
     def get_connection(db_path: str, enable_wal: bool = True, timeout: float = 10.0) -> sqlite3.Connection:
         """Abre y configura una conexión SQLite con modo WAL y llaves foráneas."""
-        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        abs_path = os.path.abspath(db_path)
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
 
-        conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        conn = sqlite3.connect(abs_path, timeout=timeout, check_same_thread=False)
         conn.row_factory = sqlite3.Row
 
         cursor = conn.cursor()
         cursor.execute("PRAGMA foreign_keys = ON;")
-        if enable_wal:
+        if enable_wal and abs_path not in DatabaseManager._wal_configured_paths:
             cursor.execute("PRAGMA journal_mode = WAL;")
             cursor.execute("PRAGMA synchronous = NORMAL;")
+            DatabaseManager._wal_configured_paths.add(abs_path)
         cursor.close()
 
         return conn

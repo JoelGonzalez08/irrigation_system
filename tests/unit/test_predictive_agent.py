@@ -18,15 +18,27 @@ from intelligence import (
 )
 
 
+from unittest.mock import MagicMock
+
+
+@pytest.fixture(scope="module")
+def rag_corpus_compartido(tmp_path_factory):
+    """Indexa el corpus agronómico una única vez por módulo para evitar re-indexar en cada test."""
+    base_dir = tmp_path_factory.mktemp("rag_predictive_module")
+    con_path = str(base_dir / "test_conocimiento_agente.db")
+    repo_con = RepositorioConocimiento(con_path, enable_wal=False)
+    rag = RAGEngine(repo_con)
+    rag.cargar_corpus_predeterminado(incluir_pdfs=False)
+    return rag
+
+
 @pytest.fixture
-def entorno_agente():
-    """Configura el entorno completo del agente con bases de datos temporales."""
+def entorno_agente(rag_corpus_compartido):
+    """Configura el entorno completo del agente con base operativa temporal y RAG compartido."""
     temp_dir = tempfile.mkdtemp()
     op_path = os.path.join(temp_dir, "test_operativa_agente.db")
-    con_path = os.path.join(temp_dir, "test_conocimiento_agente.db")
 
-    repo_op = RepositorioOperativo(op_path)
-    repo_con = RepositorioConocimiento(con_path)
+    repo_op = RepositorioOperativo(op_path, enable_wal=False)
 
     # 1. Configurar zona de cultivo
     zona = ZonaCultivo(
@@ -43,18 +55,23 @@ def entorno_agente():
     )
     repo_op.guardar_o_actualizar_zona(zona)
 
-    # 2. Inicializar RAG e indexar corpus
-    rag = RAGEngine(repo_con)
-    rag.cargar_corpus_predeterminado()
-
-    # 3. Componentes analíticos y meteorológicos
+    # 2. Componentes analíticos y meteorológicos (mock offline rápido para unit test)
     analisis = AnalisisHistorico(repo_op)
     modelo_secado = ModeloTasaSecado(model_file_path=None)
-    weather = OpenMeteoClient()
+    weather = MagicMock(spec=OpenMeteoClient)
+    weather.consultar_pronostico_en_vivo.return_value = {
+        "origen": "FALLBACK_CLIMATOLOGICO_LOCAL",
+        "temperatura_ext_c": 29.5,
+        "humedad_ext_pct": 72.0,
+        "et0_dia_mm": 4.5,
+        "et0_proximas_6h_mm": 1.35,
+        "probabilidad_lluvia_max_pct": 10.0,
+        "precipitacion_acumulada_mm": 0.0,
+    }
 
-    # 4. Arnés y Agente
+    # 3. Arnés y Agente
     arnes = ArnesHerramientasAgente(
-        rag_engine=rag,
+        rag_engine=rag_corpus_compartido,
         analisis_historico=analisis,
         modelo_tasa_secado=modelo_secado,
         weather_client=weather
@@ -67,7 +84,7 @@ def entorno_agente():
 
     yield agente, arnes, repo_op, zona
     # Limpieza
-    for p in (op_path, con_path):
+    for p in (op_path,):
         if os.path.exists(p):
             try:
                 os.remove(p)
@@ -228,3 +245,110 @@ def test_integracion_agente_con_estrategia_predictiva(entorno_agente):
 
     assert decision.requiere_riego is True
     assert decision.estrategia == "PREDICTIVA_RAG"
+
+
+def test_rag_tres_capas_suelo_franco_arenoso_y_reglas_sistema(entorno_agente):
+    """Verifica la indexación y búsqueda diferenciada en Capa 1 (Agronomía) y Capa 2 (Reglas del Sistema)."""
+    _, arnes, _, _ = entorno_agente
+    arnes.reset_sesion()
+
+    # Capa 1 (Agronomía): Suelo Franco-Arenoso Saxton & Rawls (2006)
+    frags_suelo = arnes.buscar_conocimiento(
+        "suelo franco arenoso Saxton Rawls capacidad de campo infiltracion basica",
+        categoria="ESTATICA_AGRONOMIA",
+    )
+    assert len(frags_suelo) > 0
+    assert any("18.0" in f["contenido"] or "Franco-Arenoso" in f["contenido"] for f in frags_suelo)
+
+    # Capa 2 (Sistema): Reglas de bloqueo de relés y fórmulas F01-F34
+    frags_reglas = arnes.buscar_conocimiento(
+        "reglas bloqueo rele bomba ESPERAR_INFILTRACION SONDA_SOSPECHOSA F03 TAW",
+        categoria="SISTEMA_REGLAS",
+    )
+    assert len(frags_reglas) > 0
+    assert all(f["categoria"] == "SISTEMA_REGLAS" for f in frags_reglas)
+
+
+def test_diagnostico_operativo_y_auditoria_formulas(entorno_agente):
+    """Verifica las Funciones 1 y 2 del Agente: Diagnóstico Operativo en lenguaje natural y Auditoría Matemática."""
+    agente, _, _, _ = entorno_agente
+    from core.models.zona_cultivo import PIMENTON
+
+    # Función 1: Agricultor pregunta por qué no encendió la bomba tras un riego hace 5 min (< Delta_min=20 min)
+    ctx_bloqueado = ContextoEvaluacion(
+        humedad_suelo=14.5,
+        temperatura=31.0,
+        luminosidad=22000.0,
+        humedad_ambiente=55.0,
+        min_desde_riego=5.0,
+        calidad_lectura="ADVERTENCIA",
+    )
+    resp_op = agente.responder_consulta_operativa(
+        "¿Por qué la bomba no encendió si la humedad bajó a 14.5%?",
+        contexto=ctx_bloqueado,
+        zona=PIMENTON,
+    )
+    assert "ESPERAR_INFILTRACION" in resp_op["explicacion"]
+    assert "SONDA_SOSPECHOSA" in resp_op["explicacion"]
+    assert len(resp_op["fragmentos_citados"]) > 0
+
+    # Función 2: Auditoría de las ecuaciones F03 (TAW=20 mm), F04 (RAW=6 mm), F05 (umbral=15%)
+    auditoria = agente.auditar_decision_y_formulas(humedad_actual=14.0, zona=PIMENTON)
+    desglose = auditoria["desglose_formulas"]
+    assert desglose["F03_TAW_mm"]["resultado_mm"] == pytest.approx(20.0, abs=0.1)
+    assert desglose["F04_RAW_mm"]["resultado_mm"] == pytest.approx(6.0, abs=0.1)
+    assert desglose["F05_theta_umbral_pct"]["resultado_pct"] == pytest.approx(15.0, abs=0.1)
+    assert len(auditoria["fragmentos_citados"]) > 0
+
+
+def test_gobernanza_hitl_sonda_sospechosa_y_resolucion(entorno_agente):
+    """Verifica que ante SONDA_SOSPECHOSA el agente retenga el riego en un Ticket HITL hasta aprobación humana."""
+    agente, _, _, _ = entorno_agente
+
+    ctx_hitl = ContextoEvaluacion(
+        humedad_suelo=41.0,
+        temperatura=31.0,
+        luminosidad=0.85,
+        calidad_lectura="ADVERTENCIA",
+        diagnostico={
+            "invoca_nivel3": True,
+            "hallazgos": ["SONDA_SOSPECHOSA", "VPD_ALTO"],
+            "decision_nivel2": "NO_REGAR",
+        },
+    )
+    decision_retenida = agente.predecir_demanda(ctx_hitl)
+    assert decision_retenida.requiere_riego is False
+    assert decision_retenida.modo_ejecucion == "REQUIERE_APROBACION_HUMANA"
+    assert decision_retenida.ticket_hitl_id is not None
+
+    # El operador aprueba el ticket desde la interfaz HMI
+    decision_aprobada = agente.resolver_ticket_hitl(
+        decision_retenida.ticket_hitl_id,
+        aprobado=True,
+        comentario_operador="Sonda verificada visualmente en cama 1",
+    )
+    assert decision_aprobada is not None
+    assert decision_aprobada.requiere_riego is True
+    assert decision_aprobada.modo_ejecucion == "AUTONOMO"
+
+
+def test_pdf_ingestion_pipeline_y_adaptadores():
+    """Verifica la extracción de tablas a Markdown y el pipeline de ingesta PDF sin dependencias externas."""
+    from intelligence.ingestion.pdf_loader import PDFIngestionPipeline
+
+    pipeline = PDFIngestionPipeline()
+    md_tabla = pipeline._tabla_a_markdown([
+        ["Textura USDA", "theta_FC (%)", "theta_WP (%)", "Ib (mm/h)"],
+        ["Franco-Arenoso", "18.0", "8.0", "25.0"],
+    ])
+    assert "| Textura USDA | theta_FC (%) | theta_WP (%) | Ib (mm/h) |" in md_tabla
+    assert "| Franco-Arenoso | 18.0 | 8.0 | 25.0 |" in md_tabla
+
+    # Simular un flujo PDF mínimo con operador Tj
+    fake_pdf = b"%PDF-1.4\nstream\n(Suelo Franco Arenoso Saxton Rawls TAW 20 mm) Tj\nendstream\n%%EOF"
+    doc = pipeline.extraer_desde_bytes(fake_pdf, nombre_archivo="test_saxton.pdf")
+    assert "Suelo Franco Arenoso" in doc.texto_completo_integrado
+    frags = pipeline.fragmentar_documento_pdf(doc)
+    assert len(frags) == 1
+    assert frags[0]["meta"]["categoria"] == "ESTATICA_AGRONOMIA"
+

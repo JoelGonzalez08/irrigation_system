@@ -17,6 +17,9 @@ class DecisionRiego:
     codigo_decision: str = "NO_REGAR"  # 'REGAR', 'NO_REGAR', 'ESPERAR_INFILTRACION', 'BLOQUEO_SATURACION', 'SIN_DATO_VALIDO'
     pulsos_fraccionados_s: Tuple[float, ...] = field(default_factory=tuple)
     volumen_total_reposicion_ml: float = 0.0
+    modo_ejecucion: str = "AUTONOMO"  # 'AUTONOMO' | 'REQUIERE_APROBACION_HUMANA'
+    ticket_hitl_id: Optional[str] = None
+    fragmentos_citados: Tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass

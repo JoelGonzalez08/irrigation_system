@@ -183,6 +183,7 @@ void realizarMuestreoYPublicar() {
 
     char bufferAgrupado[300];
     serializeJson(docAgrupado, bufferAgrupado);
+    Serial.println(bufferAgrupado); // Espejo agrupado multivariable por Serial USB
     if (mqttClient.connected()) {
         mqttClient.publish("v1/irrigation/ESP32-CAMPO-01/telemetry", bufferAgrupado);
     }

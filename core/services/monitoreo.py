@@ -284,7 +284,10 @@ def validar_propuesta_agente(
         return False, "duracion_fuera_de_limites"
     if min_desde_riego < zona.delta_min_min:
         return False, "intervalo_minimo"
-    if theta >= zona.lim_muy_bueno_pct:
+    lim_sup = getattr(zona, "lim_muy_bueno_pct", None)
+    if lim_sup is None or (zona.h_max > 25.0 and lim_sup < 25.0):
+        lim_sup = zona.h_max
+    if theta >= lim_sup:
         return False, "humedad_ya_adecuada"
     return True, "ok"
 

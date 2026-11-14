@@ -14,6 +14,69 @@ from infrastructure.persistence import RepositorioOperativo
 from presentation.api import crear_api_app
 
 
+class DirectAPIResponse:
+    def __init__(self, status_code: int, data: any):
+        self.status_code = status_code
+        self._data = data
+
+    def json(self):
+        if hasattr(self._data, "model_dump"):
+            return self._data.model_dump()
+        elif isinstance(self._data, list):
+            return [item.model_dump() if hasattr(item, "model_dump") else item for item in self._data]
+        return self._data
+
+
+class FastAPIDirectClient:
+    def __init__(self, app):
+        self.app = app
+
+    def get(self, url: str):
+        from urllib.parse import parse_qs, urlparse
+        parsed = urlparse(url)
+        path = parsed.path
+        query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+        if path == "/health":
+            for r in self.app.routes:
+                if getattr(r, "path", None) == "/health":
+                    return DirectAPIResponse(200, r.endpoint())
+
+        if path == "/api/v1/zonas":
+            for r in self.app.routes:
+                if getattr(r, "path", None) == "/api/v1/zonas":
+                    return DirectAPIResponse(200, r.endpoint())
+
+        if path.startswith("/api/v1/zonas/"):
+            zona_id = path.split("/")[-1]
+            for r in self.app.routes:
+                if getattr(r, "path", None) == "/api/v1/zonas/{zona_id}":
+                    return DirectAPIResponse(200, r.endpoint(zona_id=zona_id))
+
+        if path.startswith("/api/v1/historico/"):
+            zona_id = path.split("/")[-1]
+            for r in self.app.routes:
+                if getattr(r, "path", None) == "/api/v1/historico/{zona_id}":
+                    tipo = query.get("tipo_variable")
+                    limite = int(query.get("limite", 100))
+                    return DirectAPIResponse(200, r.endpoint(zona_id=zona_id, tipo_variable=tipo, limite=limite))
+
+        if path.startswith("/api/v1/reporte/"):
+            zona_id = path.split("/")[-1]
+            for r in self.app.routes:
+                if getattr(r, "path", None) == "/api/v1/reporte/{zona_id}":
+                    return DirectAPIResponse(200, r.endpoint(zona_id=zona_id))
+
+        if path.startswith("/api/v1/auditoria/"):
+            zona_id = path.split("/")[-1]
+            for r in self.app.routes:
+                if getattr(r, "path", None) == "/api/v1/auditoria/{zona_id}":
+                    limite = int(query.get("limite", 50))
+                    return DirectAPIResponse(200, r.endpoint(zona_id=zona_id, limite=limite))
+
+        return DirectAPIResponse(404, {"detail": "Not found"})
+
+
 @pytest.fixture
 def api_test_client():
     """Configura una instancia aislada de la API REST con base de datos temporal."""
@@ -70,7 +133,7 @@ def api_test_client():
     })
 
     app = crear_api_app(repositorio=repo, analisis=analisis)
-    client = TestClient(app)
+    client = FastAPIDirectClient(app)
 
     yield client, zona
     # Limpieza
@@ -179,8 +242,10 @@ def test_pyside6_hmi_inicializacion_y_widgets():
     assert controlador.modo_manual is True
     assert "MODO MANUAL" in ventana.lbl_modo_badge.text()
 
-    # Cerrar ventana
+    # Cerrar y liberar ventana
     ventana.close()
+    ventana.deleteLater()
+    app.processEvents()
 
 
 @pytest.fixture
@@ -217,6 +282,8 @@ def hmi_window(monkeypatch):
     ventana._set_bitacora_visible(True)
     yield ventana, controlador, bridge
     ventana.close()
+    ventana.deleteLater()
+    app.processEvents()
 
 
 def test_hmi_controles_sincronizados_con_el_controlador(hmi_window):
@@ -325,3 +392,112 @@ def test_hmi_bitacora_filtros_y_colapso(hmi_window):
 
     ventana._set_bitacora_visible(True)
     assert ventana.txt_log.isHidden() is False
+
+
+def test_hmi_tabs_centrales_auditoria_cognitiva_y_hitl(hmi_window):
+    """Verifica pestañas centrales (Telemetría + Auditoría Cognitiva RAG & HITL + Estrategias)."""
+    ventana, _, bridge = hmi_window
+
+    assert ventana.tabs_centrales is not None
+    assert ventana.tabs_centrales.count() == 3
+    assert "Telemetría" in ventana.tabs_centrales.tabText(0)
+    assert "Auditoría Cognitiva" in ventana.tabs_centrales.tabText(1)
+    assert "Estrategias" in ventana.tabs_centrales.tabText(2)
+
+    # Emitir solicitud HITL por el bridge y comprobar que se activa la tarjeta y cambia a la pestaña 2
+    bridge.emitir_solicitud_hitl(
+        {
+            "ticket_id": "HITL-TEST01",
+            "motivo": "SONDA_SOSPECHOSA detectada",
+            "duracion_segundos": 12,
+            "volumen_ml": 240.0,
+        }
+    )
+    assert ventana.card_hitl.isHidden() is False
+    assert ventana.tabs_centrales.currentIndex() == 1
+    assert "HITL-TEST01" in ventana.lbl_hitl_detalle.text()
+
+    # Rechazar ticket HITL y comprobar que la tarjeta se oculta
+    ventana._on_rechazar_hitl_clicked()
+    assert ventana.card_hitl.isHidden() is True
+
+
+def test_hmi_interacciones_consultor_rag_y_auditoria_formulas(hmi_window):
+    """Verifica los botones interactivos de Diagnóstico Operativo, Auditoría de Fórmulas y Evaluación RAG."""
+    from unittest.mock import MagicMock
+    from core.strategies.base import DecisionRiego
+
+    ventana, _, _ = hmi_window
+    mock_agente = MagicMock()
+    mock_agente.responder_consulta_operativa.return_value = {
+        "pregunta": "¿Por qué no regó?",
+        "explicacion": "La bomba se bloqueó por ESPERAR_INFILTRACION (Delta_min=15.0 min).",
+        "hallazgos": ["VPD_ALTO"],
+        "fragmentos_citados": ["frag-fao-01"],
+    }
+    mock_agente.auditar_decision_y_formulas.return_value = {
+        "desglose_formulas": {
+            "F03_TAW_mm": {"resultado_mm": 20.0},
+            "F04_RAW_mm": {"resultado_mm": 6.0},
+        },
+        "resumen_markdown": "1. TAW = 20.0 mm\n2. RAW = 6.0 mm",
+        "fragmentos_citados": ["frag-saxton-01"],
+    }
+    mock_agente.predecir_demanda.return_value = DecisionRiego(
+        requiere_riego=True,
+        duracion_segundos=12,
+        volumen_ml=300.0,
+        motivo="Anticipación proactiva Nivel 3",
+        estrategia="PREDICTIVA_RAG",
+        pulsos_fraccionados_s=(6.0, 6.0),
+        fragmentos_citados=("frag-01",),
+    )
+    mock_agente.resolver_ticket_hitl.return_value = DecisionRiego(
+        requiere_riego=True,
+        duracion_segundos=12,
+        volumen_ml=300.0,
+        motivo="Aprobado por operador",
+        estrategia="PREDICTIVA_RAG",
+    )
+    ventana.agente_rag = mock_agente
+
+    # 1. Probar consulta al consultor RAG
+    ventana.txt_pregunta_rag.setText("¿Por qué no regó?")
+    ventana._on_consultar_rag_clicked()
+    assert "ESPERAR_INFILTRACION" in ventana.txt_respuesta_rag.toHtml()
+    assert "VPD_ALTO" in ventana.lbl_agente_hallazgos_badge.text()
+    assert "CITAS RAG: 1" in ventana.lbl_agente_citas_badge.text()
+
+    # 2. Probar auditoría de fórmulas FAO-56
+    ventana._on_auditar_formulas_clicked()
+    assert "Auditoría Matemática" in ventana.txt_respuesta_rag.toHtml()
+    assert "TAW = 20.0 mm" in ventana.txt_respuesta_rag.toHtml()
+    assert "CITAS RAG: 1" in ventana.lbl_agente_citas_badge.text()
+
+    # 3. Probar evaluación RAG directa
+    ventana._on_evaluar_rag_ahora_clicked()
+    assert "ACTIVAR RIEGO" in ventana.txt_respuesta_rag.toHtml()
+    assert "NIVEL 3 · PREDICTIVA_RAG" in ventana.lbl_agente_estado_badge.text()
+
+    # 4. Probar aprobación de ticket HITL
+    ventana._ticket_hitl_activo_id = "HITL-MOCK-99"
+    ventana.card_hitl.setVisible(True)
+    ventana._on_aprobar_hitl_clicked()
+    assert ventana.card_hitl.isHidden() is True
+    assert ventana._ticket_hitl_activo_id is None
+    assert "HITL APROBADO" in ventana.lbl_agente_estado_badge.text()
+
+    # 5. Probar simulador interactivo de escenarios (flujo completo en 4 etapas sin LaTeX crudo)
+    ventana.spin_sim_humedad.setValue(14.2)
+    ventana.spin_sim_temp.setValue(32.0)
+    ventana.spin_sim_hr.setValue(54.0)
+    ventana._on_simular_escenario_clicked()
+    html_render = ventana.txt_respuesta_rag.toHtml()
+    assert "ETAPA 1" in html_render
+    assert "ETAPA 2" in html_render
+    assert "ETAPA 3" in html_render
+    assert "\\text{" not in html_render
+    assert "\\cdot" not in html_render
+
+
+

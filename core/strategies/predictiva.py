@@ -110,3 +110,48 @@ class EstrategiaPredictiva(EstrategiaRiego):
             pulsos_fraccionados_s=decision_fallback.pulsos_fraccionados_s,
             volumen_total_reposicion_ml=decision_fallback.volumen_total_reposicion_ml,
         )
+
+
+def construir_estrategia_predictiva_integrada(
+    repositorio: Optional[object] = None,
+    zona: Optional[ZonaCultivo] = None,
+    aplicar_cooldown: bool = False,
+) -> EstrategiaPredictiva:
+    """Construye e inicializa una EstrategiaPredictiva completamente cableada con el Agente Nivel 3.
+
+    Integra:
+    - Motor RAG de 3 capas con base vectorial activa (SQLite o Supabase pgvector).
+    - Arnés determinista de 9 herramientas (FAO-56, Saxton & Rawls 2006, Open-Meteo en vivo).
+    - Agente Google Gemini (gemini-2.0-flash) con fallback local offline garantizado.
+    """
+    from config import settings
+    from core.services import AnalisisHistorico
+    from infrastructure.persistence import RepositorioConocimiento, RepositorioOperativo
+    from intelligence import (
+        AgenteGeminiPredictivo,
+        ArnesHerramientasAgente,
+        ModeloTasaSecado,
+        OpenMeteoClient,
+        RAGEngine,
+    )
+
+    repo_op = repositorio or RepositorioOperativo(
+        db_path=settings.DB_OPERATIVA_PATH,
+        enable_wal=settings.SQLITE_ENABLE_WAL,
+    )
+    repo_con = RepositorioConocimiento(settings.DB_CONOCIMIENTO_PATH)
+    rag = RAGEngine(repo_con)
+    rag.cargar_corpus_predeterminado()
+    arnes = ArnesHerramientasAgente(
+        rag_engine=rag,
+        analisis_historico=AnalisisHistorico(repo_op),
+        modelo_tasa_secado=ModeloTasaSecado(model_file_path=None),
+        weather_client=OpenMeteoClient(timeout_seconds=1.5),
+    )
+    agente = AgenteGeminiPredictivo(
+        arnes_herramientas=arnes,
+        repositorio_operativo=repo_op,
+        aplicar_cooldown=aplicar_cooldown,
+    )
+    return EstrategiaPredictiva(agente_predictivo=agente, zona=zona)
+

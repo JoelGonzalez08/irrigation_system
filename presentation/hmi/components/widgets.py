@@ -1,4 +1,4 @@
-"""Widgets reutilizables para el panel HMI del sistema de riego."""
+"""Widgets reutilizables para el panel HMI SCADA del sistema de riego."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ from typing import Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .theme import COLORS
+try:
+    from ..theme import COLORS, MONO_FONT_FAMILY
+except ImportError:
+    from presentation.hmi.theme import COLORS, MONO_FONT_FAMILY
 
 
 def _repolish(widget: QtWidgets.QWidget):
@@ -17,7 +20,7 @@ def _repolish(widget: QtWidgets.QWidget):
 
 
 class StatusBadge(QtWidgets.QLabel):
-    """Etiqueta compacta de estado con nivel visual."""
+    """Etiqueta compacta de instrumentación con nivel visual formal."""
 
     def __init__(self, texto: str = "", nivel: str = "neutral", parent=None):
         super().__init__(texto, parent)
@@ -40,7 +43,7 @@ class MetricCard(QtWidgets.QFrame):
         "ok": "ÓPTIMO",
         "warn": "ATENCIÓN",
         "critical": "CRÍTICO",
-        "neutral": "—",
+        "neutral": "INACTIVO",
         "offline": "SIN DATOS",
     }
 
@@ -48,11 +51,11 @@ class MetricCard(QtWidgets.QFrame):
         super().__init__(parent)
         self.setObjectName("metricCard")
         self._color = color
-        self.setMinimumHeight(94)
+        self.setMinimumHeight(78)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(3)
+        layout.setSpacing(2)
 
         cabecera = QtWidgets.QHBoxLayout()
         cabecera.setContentsMargins(0, 0, 0, 0)
@@ -63,7 +66,7 @@ class MetricCard(QtWidgets.QFrame):
         cabecera.addWidget(self.lbl_titulo)
         cabecera.addStretch(1)
 
-        self.lbl_estado = QtWidgets.QLabel("—")
+        self.lbl_estado = QtWidgets.QLabel("INACTIVO")
         self.lbl_estado.setObjectName("estadoPill")
         self.lbl_estado.setAlignment(QtCore.Qt.AlignCenter)
         self.lbl_estado.setProperty("estado", "neutral")
@@ -87,7 +90,7 @@ class MetricCard(QtWidgets.QFrame):
     def _aplicar_color_valor(self, color: Optional[str] = None):
         color = color or self._color
         self.lbl_valor.setStyleSheet(
-            f"font-size: 22px; font-weight: 900; color: {color};"
+            f"font-size: 20px; font-weight: 800; color: {color}; font-family: {MONO_FONT_FAMILY};"
         )
 
     def actualizar_valor(self, texto: str, color: Optional[str] = None):
@@ -95,7 +98,7 @@ class MetricCard(QtWidgets.QFrame):
         self._aplicar_color_valor(color)
 
     def actualizar_estado(self, estado: str, texto: Optional[str] = None):
-        texto = texto or self.ESTADOS.get(estado, "—")
+        texto = texto or self.ESTADOS.get(estado, "INACTIVO")
         self.lbl_estado.setText(texto)
         self.lbl_estado.setProperty("estado", estado)
         _repolish(self.lbl_estado)
@@ -108,15 +111,15 @@ class MetricCard(QtWidgets.QFrame):
 
 
 class KpiTile(QtWidgets.QFrame):
-    """Indicador compacto de la franja superior."""
+    """Indicador compacto de instrumentación de la franja superior."""
 
     def __init__(self, titulo: str, valor: str = "—", sub: str = "", parent=None):
         super().__init__(parent)
         self.setObjectName("kpiTile")
-        self.setMinimumHeight(58)
+        self.setMinimumHeight(52)
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(10, 7, 10, 7)
-        layout.setSpacing(2)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(1)
 
         self.lbl_titulo = QtWidgets.QLabel(titulo.upper())
         self.lbl_titulo.setObjectName("kpiTitle")
@@ -137,11 +140,15 @@ class KpiTile(QtWidgets.QFrame):
 
 
 class Banner(QtWidgets.QFrame):
-    """Banda de aviso persistente con acuse de recibo."""
+    """Banda formal de aviso operativo persistente con acuse de recibo."""
 
     cerrado = QtCore.Signal()
 
-    ICONOS = {"info": "ℹ", "warn": "⚠", "critical": "⛔"}
+    ICONOS = {
+        "info": "[INFO]",
+        "warn": "[PRECAUCIÓN]",
+        "critical": "[ALARMA CRÍTICA]",
+    }
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -150,10 +157,10 @@ class Banner(QtWidgets.QFrame):
         self.setVisible(False)
 
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 8, 6)
-        layout.setSpacing(8)
+        layout.setContentsMargins(12, 6, 10, 6)
+        layout.setSpacing(10)
 
-        self.lbl_icono = QtWidgets.QLabel("ℹ")
+        self.lbl_icono = QtWidgets.QLabel("[INFO]")
         self.lbl_icono.setObjectName("bannerIcon")
         layout.addWidget(self.lbl_icono)
 
@@ -163,20 +170,21 @@ class Banner(QtWidgets.QFrame):
         layout.addWidget(self.lbl_texto, 1)
 
         self.btn_cerrar = QtWidgets.QToolButton()
-        self.btn_cerrar.setText("✕")
+        self.btn_cerrar.setText("DESCARTAR")
         self.btn_cerrar.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
-        self.btn_cerrar.setToolTip("Descartar aviso")
+        self.btn_cerrar.setToolTip("Reconocer y descartar aviso operativo")
         self.btn_cerrar.setStyleSheet(
-            "QToolButton { background: transparent; border: none; color: #a6adc8;"
-            " font-size: 13px; font-weight: 800; padding: 2px 6px; }"
-            "QToolButton:hover { color: #cdd6f4; }"
+            f"QToolButton {{ background: {COLORS['surface1']}; border: 1px solid {COLORS['surface2']}; "
+            f"color: {COLORS['subtext']}; font-size: 10px; font-weight: 800; font-family: {MONO_FONT_FAMILY}; "
+            f"padding: 3px 8px; border-radius: 3px; }}"
+            f"QToolButton:hover {{ background: {COLORS['surface2']}; color: {COLORS['text']}; border-color: {COLORS['blue']}; }}"
         )
         self.btn_cerrar.clicked.connect(self._cerrar)
         layout.addWidget(self.btn_cerrar)
 
     def mostrar(self, texto: str, nivel: str = "info"):
         self.lbl_texto.setText(texto)
-        self.lbl_icono.setText(self.ICONOS.get(nivel, "ℹ"))
+        self.lbl_icono.setText(self.ICONOS.get(nivel, "[INFO]"))
         self.setProperty("nivel", nivel)
         _repolish(self)
         self.setVisible(True)
@@ -190,7 +198,7 @@ class Banner(QtWidgets.QFrame):
 
 
 class Toast(QtWidgets.QLabel):
-    """Mensaje flotante no bloqueante para confirmar acciones."""
+    """Notificación técnica flotante no bloqueante para confirmar acciones operativas."""
 
     def __init__(self, parent: QtWidgets.QWidget):
         super().__init__(parent)
@@ -205,7 +213,7 @@ class Toast(QtWidgets.QLabel):
         self._timer.timeout.connect(self.hide)
 
     def mostrar(self, texto: str, nivel: str = "info", duracion_ms: int = 3200):
-        self.setText(texto)
+        self.setText(f"[SYS] {texto}")
         self.setProperty("nivel", nivel)
         _repolish(self)
         self.adjustSize()
