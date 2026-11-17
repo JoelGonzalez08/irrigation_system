@@ -198,3 +198,64 @@ def test_controlador_gobernanza_hitl_callback():
     assert tickets_capturados[0]["ticket_id"] == "HITL-TEST-99"
     assert tickets_capturados[0]["duracion_segundos"] == 12
 
+
+def test_verificacion_post_riego_f30_alerta_sensor():
+    """Verifica que la evaluación post-riego (E13/F30) no falle por firma y active F2_ALERTA_SENSOR si no sube humedad."""
+    from core.state_machine import SubestadoFallo
+
+    zona = ZonaCultivo(
+        nombre_zona="Zona Post Riego",
+        especie="Capsicum",
+        humedad_critica_hc=15.0,
+        duracion_min_tmin=5,
+        duracion_max_tmax=15,
+        caudal_bomba_q_ml_s=20.0,
+    )
+    bomba = Actuador(limite_seguridad_segundos=15)
+    controlador = ControladorRiego(
+        zona_cultivo=zona,
+        actuador=bomba,
+        estrategia_inicial=EstrategiaUmbralFija(umbral_minimo=15.0, duracion_segundos=10),
+        habilitar_filtro=False,
+    )
+    controlador.iniciar_sistema()
+
+    # 1. Primer paquete bajo umbral ejecuta riego y guarda humedad_pre_riego
+    dec1 = controlador.recibir_telemetria({"humedad_suelo": 14.0, "temperatura": 26.0, "humedad_ambiente": 60.0})
+    assert dec1 is not None and dec1.requiere_riego is True
+    assert controlador.humedad_pre_riego == 14.0
+    assert controlador.ultimo_volumen_riego_ml > 0
+
+    # 2. Siguiente paquete sin subida física de humedad activa F2_ALERTA_SENSOR sin TypeError
+    controlador.recibir_telemetria({"humedad_suelo": 13.9, "temperatura": 26.0, "humedad_ambiente": 60.0})
+    assert controlador.ultima_verificacion_post_riego is not None
+    assert controlador.ultima_verificacion_post_riego["estado_respuesta"] == "CANALIZACION_O_SONDA_AISLADA"
+    assert controlador.subestado_fallo == SubestadoFallo.F2_ALERTA_SENSOR
+
+
+def test_transicion_fallback_motor_predictivo_desde_inicializando():
+    """Verifica que un fallback predictivo desde INICIALIZANDO no dispare InvalidStateTransitionError."""
+    zona = ZonaCultivo(nombre_zona="Zona Fallback", especie="Capsicum", humedad_critica_hc=15.0)
+    bomba = Actuador(limite_seguridad_segundos=15)
+
+    class EstrategiaMockFallback:
+        tipo = "PREDICTIVA_RAG"
+        def evaluar(self, ctx):
+            from core.strategies.base import DecisionRiego
+            return DecisionRiego(
+                requiere_riego=False,
+                motivo="Fallback convencional Nivel 2",
+                estrategia="FALLBACK_UMBRAL_CONVENCIONAL",
+            )
+
+    controlador = ControladorRiego(
+        zona_cultivo=zona,
+        actuador=bomba,
+        estrategia_inicial=EstrategiaMockFallback(),
+        habilitar_filtro=False,
+    )
+    dec = controlador.recibir_telemetria({"humedad_suelo": 18.0})
+    assert dec is not None
+    assert controlador.estado == EstadoSistema.MODO_AUTOMATICO
+
+

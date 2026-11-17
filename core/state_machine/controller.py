@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 from uuid import UUID
 
 from core.models import Actuador, EventoRiego, LecturaSensor, SensorHumedadSuelo, SensorLuz, SensorTemperatura, ZonaCultivo
-from core.services.etapas import diagnosticar, obtener_etapa, tasa_esperada_pct_h
+from core.services.etapas import diagnosticar, estado_respuesta_riego, obtener_etapa, tasa_esperada_pct_h
 from core.services.hardware import (
     calidad_sonda_unica,
     corregir_aht21,
@@ -20,9 +20,12 @@ from core.strategies import ContextoEvaluacion, DecisionRiego, EstrategiaRiego, 
 from .states import (
     EmergencyStopActiveError,
     EstadoSistema,
+    InvalidStateTransitionError,
     IrrigationDomainError,
     SubestadoAutomatico,
+    SubestadoFallo,
     SubestadoManual,
+    es_transicion_valida,
 )
 
 logger = logging.getLogger("ControladorRiego")
@@ -70,21 +73,31 @@ class ControladorRiego:
         self.estado: EstadoSistema = EstadoSistema.INICIALIZANDO
         self.subestado_auto: SubestadoAutomatico = SubestadoAutomatico.MONITOREANDO
         self.subestado_manual: SubestadoManual = SubestadoManual.ESPERANDO_COMANDO
+        self.subestado_fallo: Optional[SubestadoFallo] = None
 
         self.modo_manual: bool = False
         self.estado_riego: bool = False
         self.motivo_emergencia: str = ""
 
-        # Gestión de resiliencia y último paquete de diagnóstico
+        # Gestión de resiliencia, tope diario (E12), verificación post-riego (E13) y paquete de diagnóstico
         self.reintentos_telemetria: int = 0
         self.max_reintentos_telemetria: int = 3
         self.tasa_desecacion_actual: Optional[float] = None
         self.ultimo_resultado_ciclo: Optional[Dict[str, Any]] = None
         self.ultimo_diagnostico: Optional[Dict[str, Any]] = None
+        self.humedad_pre_riego: Optional[float] = None
+        self.ultimo_volumen_riego_ml: Optional[float] = None
+        self.ultima_verificacion_post_riego: Optional[Dict[str, Any]] = None
+        self.volumen_acumulado_hoy_ml: float = 0.0
+        self._fecha_volumen_acumulado = datetime.now(timezone.utc).date()
 
-    def _cambiar_estado(self, nuevo_estado: EstadoSistema, detalle: str = ""):
-        """Efectúa una transición de estado y notifica a los observadores (HMI/Logs)."""
+    def _cambiar_estado(self, nuevo_estado: EstadoSistema, detalle: str = "", validar: bool = True):
+        """Efectúa una transición de estado validada y notifica a los observadores (HMI/Logs)."""
         if self.estado != nuevo_estado:
+            if validar and not es_transicion_valida(self.estado, nuevo_estado):
+                raise InvalidStateTransitionError(
+                    f"Transición de estado inválida en FSM: {self.estado.name} -> {nuevo_estado.name}"
+                )
             logger.info(f"FSM Transición: {self.estado.name} -> {nuevo_estado.name} ({detalle})")
             self.estado = nuevo_estado
             if self.on_estado_changed:
@@ -93,11 +106,15 @@ class ControladorRiego:
                 except Exception as e:
                     logger.error(f"Error en callback on_estado_changed: {e}")
 
+    def cambiar_estado_seguro(self, nuevo_estado: EstadoSistema, detalle: str = ""):
+        """API pública para ejecutar una transición verificada contra la matriz formal de la FSM."""
+        self._cambiar_estado(nuevo_estado, detalle, validar=True)
+
     def iniciar_sistema(self) -> bool:
         """Inicializa los subsistemas y conmuta al modo operativo correspondiente."""
         logger.info("Inicializando Controlador de Riego...")
-        if not self.zona:
-            self._cambiar_estado(EstadoSistema.FALLO_ACTUADOR, "Zona no configurada")
+        if not self.zona or not self.actuador:
+            self._cambiar_estado(EstadoSistema.FALLO_INICIALIZACION, "Error en configuración de zona o actuador")
             return False
 
         if self.modo_manual:
@@ -277,6 +294,7 @@ class ControladorRiego:
         # Restaurar estado si se recupera la telemetría
         if self.estado in (EstadoSistema.FALLO_TELEMETRIA, EstadoSistema.MODO_DEGRADADO):
             self.reintentos_telemetria = 0
+            self.subestado_fallo = None
             nuevo = EstadoSistema.MODO_MANUAL if self.modo_manual else EstadoSistema.MODO_AUTOMATICO
             self._cambiar_estado(nuevo, "Señal M2M restablecida")
 
@@ -287,13 +305,25 @@ class ControladorRiego:
             try:
                 from config import settings
                 from core.services.agro_formulas import adc_a_theta
-                adc_val = float(telemetria.get("adc", telemetria.get("humedad_suelo_cruda", 2400.0)))
+                adc_raw = telemetria.get("adc", telemetria.get("humedad_suelo_cruda"))
+                adc_val = float(adc_raw)
                 hum_suelo_in = adc_a_theta(adc_val, settings.CALIB_R_SECO_RS, settings.CALIB_R_AGUA_RH)
                 telemetria["humedad_suelo"] = hum_suelo_in
-            except Exception:
-                hum_suelo_in = 50.0
+            except Exception as err_adc:
+                self.registrar_alerta_sensor(f"Lectura ADC inválida ({err_adc})")
+                return None
+        elif "humedad_suelo" in telemetria and telemetria["humedad_suelo"] is not None:
+            try:
+                hum_suelo_in = float(telemetria["humedad_suelo"])
+            except (TypeError, ValueError) as err_hum:
+                self.registrar_alerta_sensor(f"Humedad de suelo inválida ({err_hum})")
+                return None
+        elif self.ultimo_hum_suelo_raw is not None:
+            hum_suelo_in = self.ultimo_hum_suelo_raw
         else:
-            hum_suelo_in = float(telemetria.get("humedad_suelo", 50.0))
+            logger.warning("[FSM] Paquete de telemetría sin humedad_suelo ni histórico previo; omitiendo evaluación (fail-closed).")
+            return None
+
         self.ultimo_hum_suelo_raw = hum_suelo_in
 
         # Filtrado digital si está habilitado y la lectura no viene previamente filtrada
@@ -310,6 +340,32 @@ class ControladorRiego:
         else:
             hum_suelo = hum_suelo_in
             self.ultimo_hum_suelo_filtrada = float(telemetria.get("humedad_suelo_filtrada", hum_suelo))
+
+        # Etapa E13 / F30: Verificación de respuesta física post-riego cuando llega una nueva medición de suelo
+        if (
+            "humedad_suelo" in telemetria
+            and self.humedad_pre_riego is not None
+            and self.ultimo_volumen_riego_ml is not None
+            and self.ultimo_volumen_riego_ml > 0
+        ):
+            delta_theta = float(hum_suelo) - float(self.humedad_pre_riego)
+            estado_resp = estado_respuesta_riego(
+                delta_theta=delta_theta,
+                volumen_ml=float(self.ultimo_volumen_riego_ml),
+                zona=self.zona,
+            )
+            self.ultima_verificacion_post_riego = {
+                "theta_pre": round(self.humedad_pre_riego, 2),
+                "theta_post": round(hum_suelo, 2),
+                "delta_theta": round(delta_theta, 2),
+                "volumen_ml": round(self.ultimo_volumen_riego_ml, 2),
+                "estado_respuesta": estado_resp,
+            }
+            if estado_resp in ("CANALIZACION_O_SONDA_AISLADA", "BAJA"):
+                self.registrar_alerta_sensor(
+                    f"Respuesta post-riego anómala ({estado_resp}): dTheta={delta_theta:+.2f}%"
+                )
+            self.humedad_pre_riego = None
 
         temp = float(telemetria.get("temperatura", self.ultimo_temp))
         luz = float(telemetria.get("luminosidad", 0.5))
@@ -332,6 +388,15 @@ class ControladorRiego:
             except Exception as e:
                 logger.debug(f"No se pudo estimar tasa de desecación desde repositorio: {e}")
 
+        ahora_utc = datetime.now(timezone.utc)
+        if self.repositorio is not None:
+            try:
+                min_ultimo = float(self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id))
+            except Exception:
+                _, min_ultimo = self.zona.ha_pasado_intervalo_minimo(ahora_utc)
+        else:
+            _, min_ultimo = self.zona.ha_pasado_intervalo_minimo(ahora_utc)
+
         diag_en_vivo = telemetria.get("diagnostico")
         if diag_en_vivo is None and (getattr(self.zona, "theta_fc", 1.0) <= 0.35 or self.zona.h_max <= 25.0):
             try:
@@ -352,12 +417,6 @@ class ControladorRiego:
                 raw = self.zona.raw_mm
                 ia = min(1.0, max(0.0, dr / taw)) if taw > 0 else 0.0
                 vpd = vpd_kpa(temp, hum_amb)
-                ahora_utc = datetime.now(timezone.utc)
-                min_ultimo = (
-                    self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id)
-                    if self.repositorio
-                    else 999999.0
-                )
                 ra = ra_mm(LAT_CARTAGENA, ahora_utc.timetuple().tm_yday)
                 et0 = et0_hargreaves(max(temp, 30.0), min(temp - 6.0, 24.0), ra, self.zona.k_cubierta)
                 etc = etc_cultivo(kc_val, et0)
@@ -398,13 +457,25 @@ class ControladorRiego:
             temperatura=temp,
             luminosidad=luz,
             humedad_ambiente=hum_amb,
-            hora_actual=datetime.now(timezone.utc),
+            hora_actual=ahora_utc,
             tasa_desecacion_estimada=tasa_desecacion,
+            min_desde_riego=float(min_ultimo),
             calidad_lectura=str(telemetria.get("calidad", "OK")),
             diagnostico=diag_en_vivo,
         )
 
         decision = self.estrategia_activa.evaluar(contexto)
+
+        # Si el motor predictivo conmutó a fallback convencional por error de inferencia, registrar estado transitorio
+        if decision.estrategia == "FALLBACK_UMBRAL_CONVENCIONAL":
+            estado_previo = self.estado
+            self.registrar_fallo_motor_predictivo(decision.motivo)
+            destino = (
+                estado_previo
+                if estado_previo in (EstadoSistema.MODO_AUTOMATICO, EstadoSistema.MODO_DEGRADADO)
+                else EstadoSistema.MODO_AUTOMATICO
+            )
+            self._cambiar_estado(destino, "Continuando con fallback convencional Nivel 2")
 
         # Gobernanza Human-In-The-Loop (HITL): Si se requiere confirmación humana del operador
         if (
@@ -428,13 +499,20 @@ class ControladorRiego:
                     logger.error(f"Error notificando callback on_solicitud_hitl: {e}")
 
         if decision.requiere_riego:
-            # Validación determinista con la zona (incluye bloqueo de saturación si aplica)
+            vol_hoy = self._obtener_volumen_acumulado_hoy()
+            # Validación determinista con la zona (incluye bloqueo de saturación y tope volumétrico diario E12)
             valida, motivo_invalidez = self.zona.validar_propuesta_riego(
                 decision.duracion_segundos,
-                humedad_actual=hum_suelo if self.zona.hc <= self.zona.theta_sat_pct else None
+                humedad_actual=hum_suelo if self.zona.hc <= self.zona.theta_sat_pct else None,
+                volumen_acumulado_hoy_ml=vol_hoy,
             )
             if not valida:
                 logger.warning(f"Propuesta de riego rechazada por validación determinista: {motivo_invalidez}")
+                if hasattr(self.estrategia_activa, "revertir_ultima_ejecucion"):
+                    try:
+                        self.estrategia_activa.revertir_ultima_ejecucion()
+                    except Exception:
+                        pass
                 self.subestado_auto = SubestadoAutomatico.MONITOREANDO
                 return DecisionRiego(
                     requiere_riego=False,
@@ -448,13 +526,37 @@ class ControladorRiego:
             else:
                 self.subestado_auto = SubestadoAutomatico.RIEGO_CONVENCIONAL
 
-            self._ejecutar_ciclo_automatico(decision)
+            self._ejecutar_ciclo_automatico(decision, humedad_pre=hum_suelo)
         else:
             self.subestado_auto = SubestadoAutomatico.MONITOREANDO
 
         return decision
 
-    def _ejecutar_ciclo_automatico(self, decision: DecisionRiego):
+    def _obtener_volumen_acumulado_hoy(self) -> float:
+        """Calcula el volumen de agua (mL) acumulado en el día actual para el guardrail E12."""
+        hoy_utc = datetime.now(timezone.utc).date()
+        if self._fecha_volumen_acumulado != hoy_utc:
+            self._fecha_volumen_acumulado = hoy_utc
+            self.volumen_acumulado_hoy_ml = 0.0
+
+        if self.repositorio is not None and hasattr(self.repositorio, "obtener_eventos_riego"):
+            try:
+                eventos = self.repositorio.obtener_eventos_riego(self.zona.zona_id, limite=100)
+                vol_db = 0.0
+                for ev in eventos:
+                    if not ev.get("exitoso", 1):
+                        continue
+                    ts_str = ev.get("fecha_hora") or ev.get("hora_inicio")
+                    if ts_str:
+                        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                        if dt.date() == hoy_utc:
+                            vol_db += float(ev.get("volumen_ml", 0.0))
+                return max(self.volumen_acumulado_hoy_ml, vol_db)
+            except Exception:
+                pass
+        return self.volumen_acumulado_hoy_ml
+
+    def _ejecutar_ciclo_automatico(self, decision: DecisionRiego, humedad_pre: Optional[float] = None):
         """Ejecuta el accionamiento físico de la bomba en modo automático."""
         self.subestado_auto = SubestadoAutomatico.EJECUTANDO_RIEGO
         logger.info(f"Iniciando riego automático: {decision.duracion_segundos}s ({decision.motivo})")
@@ -470,6 +572,9 @@ class ControladorRiego:
         self.zona.registrar_riego()
 
         volumen_real = self.zona.calcular_volumen(decision.duracion_segundos)
+        self.volumen_acumulado_hoy_ml += volumen_real
+        self.humedad_pre_riego = humedad_pre if humedad_pre is not None else self.ultimo_hum_suelo_filtrada
+        self.ultimo_volumen_riego_ml = volumen_real
 
         self.subestado_auto = SubestadoAutomatico.REGISTRANDO_EVENTO
         evento = EventoRiego(
@@ -486,11 +591,45 @@ class ControladorRiego:
                 self.on_evento_riego(evento)
             except Exception as e:
                 logger.error(f"Error al persistir evento de riego: {e}. Activando buffer de persistencia.")
-                self._cambiar_estado(EstadoSistema.FALLO_PERSISTENCIA, str(e))
+                self.registrar_fallo_persistencia(str(e))
 
         self.estado_riego = False
         self.actuador.estado_actual = False
         self.subestado_auto = SubestadoAutomatico.MONITOREANDO
+
+    def ejecutar_riego_aprobado_hitl(self, duracion_segundos: int) -> bool:
+        """Ejecuta un pulso aprobado por supervisión humana (HITL) registrando el evento y actualizando la zona."""
+        if self.estado == EstadoSistema.PARADA_EMERGENCIA:
+            raise EmergencyStopActiveError("No se puede ejecutar riego HITL con Parada de Emergencia activa.")
+        duracion_efectiva = max(self.zona.t_min, min(int(duracion_segundos), self.zona.t_max))
+        exito = self.actuador.activar(duracion_efectiva)
+        if not exito:
+            self._cambiar_estado(EstadoSistema.FALLO_ACTUADOR, "Fallo al accionar bomba en pulso HITL")
+            self.activar_parada_emergencia("Actuador no respondió en pulso HITL.")
+            return False
+
+        ahora = datetime.now(timezone.utc)
+        self.zona.registrar_riego(ahora)
+        volumen = self.zona.calcular_volumen(duracion_efectiva)
+        self.volumen_acumulado_hoy_ml += volumen
+        self.humedad_pre_riego = self.ultimo_hum_suelo_filtrada
+        self.ultimo_volumen_riego_ml = volumen
+
+        evento = EventoRiego(
+            zona_id=self.zona.zona_id,
+            duracion_segundos=duracion_efectiva,
+            volumen_ml=volumen,
+            origen="HITL_APROBADO",
+            hora_inicio=ahora,
+            exitoso=True,
+            motivo="Riego aprobado por supervisión humana (HITL).",
+        )
+        if self.on_evento_riego:
+            try:
+                self.on_evento_riego(evento)
+            except Exception as e:
+                self.registrar_fallo_persistencia(str(e))
+        return True
 
     def ejecutar_ciclo_riego_manual(self, duracion_segundos: int) -> bool:
         """Activa manualmente el actuador de riego respetando límites de seguridad."""
@@ -511,6 +650,9 @@ class ControladorRiego:
         self.zona.registrar_riego()
 
         volumen = self.zona.calcular_volumen(duracion_efectiva)
+        self.volumen_acumulado_hoy_ml += volumen
+        self.humedad_pre_riego = self.ultimo_hum_suelo_filtrada
+        self.ultimo_volumen_riego_ml = volumen
         evento = EventoRiego(
             zona_id=self.zona.zona_id,
             duracion_segundos=duracion_efectiva,
@@ -525,6 +667,7 @@ class ControladorRiego:
                 self.on_evento_riego(evento)
             except Exception as e:
                 logger.error(f"Fallo al registrar evento manual: {e}")
+                self.registrar_fallo_persistencia(str(e))
 
         return True
 
@@ -542,23 +685,55 @@ class ControladorRiego:
         self.motivo_emergencia = motivo
         self.actuador.desactivar()
         self.estado_riego = False
-        self._cambiar_estado(EstadoSistema.PARADA_EMERGENCIA, motivo)
+        self._cambiar_estado(EstadoSistema.PARADA_EMERGENCIA, motivo, validar=False)
 
     def resetear_parada_emergencia(self):
         """Permite al operador restablecer la operación tras subsanar la contingencia."""
         logger.info("Reseteando Parada de Emergencia por intervención del operador...")
         self.motivo_emergencia = ""
+        self.subestado_fallo = None
+        self._cambiar_estado(EstadoSistema.INICIALIZANDO, "Reinicio tras parada de emergencia")
         self.iniciar_sistema()
 
     def registrar_fallo_telemetria(self):
         """Registra la falta de mensajes M2M y conmuta a Modo Degradado si se superan los reintentos."""
         self.reintentos_telemetria += 1
+        self.subestado_fallo = SubestadoFallo.F1_REINTENTO_CONEXION
         logger.warning(f"Fallo de telemetría detectado ({self.reintentos_telemetria}/{self.max_reintentos_telemetria}).")
 
         if self.reintentos_telemetria >= self.max_reintentos_telemetria:
             self._cambiar_estado(EstadoSistema.MODO_DEGRADADO, "Reintentos de telemetría agotados. Modo degradado activo.")
         else:
             self._cambiar_estado(EstadoSistema.FALLO_TELEMETRIA, f"Pérdida de señal {self.reintentos_telemetria}")
+
+    def registrar_alerta_sensor(self, motivo: str):
+        """Activa el subestado interno F2 (AlertaSensor) ante lecturas incoherentes o falta de respuesta al riego."""
+        self.subestado_fallo = SubestadoFallo.F2_ALERTA_SENSOR
+        self.subestado_auto = SubestadoAutomatico.F2_ALERTA_SENSOR
+        logger.warning(f"[FSM F2_ALERTA_SENSOR] {motivo}")
+
+    def registrar_fallo_persistencia(self, motivo: str):
+        """Activa el estado FALLO_PERSISTENCIA y el subestado F4 (RollbackEstado / Outbox LocalBuffer)."""
+        self.subestado_fallo = SubestadoFallo.F4_ROLLBACK_ESTADO
+        self.subestado_auto = SubestadoAutomatico.F4_ROLLBACK_ESTADO
+        self._cambiar_estado(EstadoSistema.FALLO_PERSISTENCIA, motivo)
+
+    def registrar_fallo_motor_predictivo(self, motivo: str):
+        """Registra la transición al estado FALLO_MOTOR_PREDICTIVO cuando el motor predictivo falla."""
+        self._cambiar_estado(EstadoSistema.FALLO_MOTOR_PREDICTIVO, motivo)
+
+    # Alias camelCase del Diagrama de Clases UML
+    def monitorearZona(self, telemetria: dict) -> Optional[DecisionRiego]:
+        """Alias camelCase del Diagrama de Clases UML para recibir_telemetria."""
+        return self.recibir_telemetria(telemetria)
+
+    def ejecutarCicloRiego(self, duracion_segundos: int) -> bool:
+        """Alias camelCase del Diagrama de Clases UML para ejecutar_ciclo_riego_manual."""
+        return self.ejecutar_ciclo_riego_manual(duracion_segundos)
+
+    def cambiarEstrategia(self, estrategia: EstrategiaRiego) -> None:
+        """Alias camelCase del Diagrama de Clases UML para establecer_estrategia."""
+        self.establecer_estrategia(estrategia)
 
     def obtener_estado_completo(self) -> dict:
         """Retorna un resumen estructurado del estado actual del sistema para la HMI/API."""
@@ -568,8 +743,11 @@ class ControladorRiego:
             "estado_riego": self.estado_riego,
             "subestado_auto": self.subestado_auto.name if not self.modo_manual else None,
             "subestado_manual": self.subestado_manual.name if self.modo_manual else None,
+            "subestado_fallo": self.subestado_fallo.name if self.subestado_fallo else None,
             "estrategia_activa": self.estrategia_activa.tipo,
             "motivo_emergencia": self.motivo_emergencia,
             "bomba_activa": self.actuador.estado_actual,
+            "volumen_acumulado_hoy_ml": round(self.volumen_acumulado_hoy_ml, 2),
+            "ultima_verificacion_post_riego": self.ultima_verificacion_post_riego,
             "ultimo_diagnostico": self.ultimo_diagnostico,
         }
