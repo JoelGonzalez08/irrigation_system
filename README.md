@@ -62,7 +62,7 @@ El sistema cuenta con un Agente Agronómico Autónomo estructurado en **4 piezas
 1. **Capa 1 — Estática (Agronomía y Suelos):**  
    Tablas certificadas del USDA / Saxton & Rawls (2006) para **Suelo Franco-Arenoso** ($\theta_{FC}=18\%$, $\theta_{WP}=8\%$, $\text{TAW}=20\text{ mm}$, $\text{RAW}=6\text{ mm}$, $\theta_{\text{umbral}}=15.0\%$, $I_b=25\text{ mm/h}$) y fisiología térmica del *Capsicum annuum* (18–27 °C diurno, 15–18 °C nocturno).
 2. **Capa 2 — Sistema (Código y Reglas de Negocio):**  
-   Documento [`intelligence/knowledge_base/reglas_motor_determinista_y_hardware.md`](file:///c:/Users/USUARIO/irrigation_system/intelligence/knowledge_base/reglas_motor_determinista_y_hardware.md) con las ecuaciones `F01` a `F34`, reglas de bloqueo de relés (`BLOQUEO_SATURACION`, `ESPERAR_INFILTRACION`) y mitigaciones de hardware.
+   Documento [`intelligence/knowledge_base/reglas_motor_determinista_y_hardware.md`](./intelligence/knowledge_base/reglas_motor_determinista_y_hardware.md) con las ecuaciones `F01` a `F34`, reglas de bloqueo de relés (`BLOQUEO_SATURACION`, `ESPERAR_INFILTRACION`) y mitigaciones de hardware.
 3. **Capa 3 — Dinámica (Telemetría en Vivo y Balance FAO-56):**  
    Inyección directa del Contrato Diagnóstico JSON (`diagnosticar()`), déficit radicular actual $D_r$, índice de estrés $I_A$, $\text{VPD}$, $ET_c$ y pronóstico horario en vivo de Open-Meteo para Cartagena.
 
@@ -74,7 +74,7 @@ El sistema incluye adaptadores desacoplados (`IVectorStore` e `IObjectStore`) qu
   ```text
   data/manuales_pdf/
   ```
-  El pipeline [`intelligence/ingestion/pdf_loader.py`](file:///c:/Users/USUARIO/irrigation_system/intelligence/ingestion/pdf_loader.py) escanea los PDFs, **convierte automáticamente las tablas numéricas a Markdown tabular** (| Col1 | Col2 |), divide en bloques de 1200 caracteres con solape de 150 y genera embeddings vectoriales BGE-M3 (384 dimensiones) de forma idempotente.
+  El pipeline [`intelligence/ingestion/pdf_loader.py`](./intelligence/ingestion/pdf_loader.py) escanea los PDFs, **convierte automáticamente las tablas numéricas a Markdown tabular** (| Col1 | Col2 |), divide en bloques de 1200 caracteres con solape de 150 y genera embeddings vectoriales BGE-M3 (384 dimensiones) de forma idempotente.
 * **Para agregar Documentos en Markdown (`.md`):**  
   Colócalos directamente en:
   ```text
@@ -131,6 +131,14 @@ irrigation_system/
 │   └── strategies/                 # Patrón Strategy (EstrategiaPredictiva, EstrategiaUmbralFija, etc.)
 ├── data/
 │   └── manuales_pdf/               # Carpeta para colocar PDFs técnicos y manuales a indexar
+├── docs/                           # DOCUMENTACIÓN TÉCNICA INTEGRAL Y DIAGRAMAS UML/PROCESOS
+│   ├── README.md                   # Índice maestro, glosario técnico y guía rápida
+│   ├── 01_arquitectura_y_capas.md  # Arquitectura Limpia de 4 capas, patrones GoF e invariantes
+│   ├── 02_diagramas_uml_y_procesos.md # Casos de Uso, Clases, FSM (F1-F4), Secuencia y Procesos ST1-ST3
+│   ├── 03_modelo_agrometeorologico_y_hardware.md # Catálogo F01-F34, variables D1-D20 y hardware C01-C26
+│   ├── 04_pipeline_datos_y_rag_agentico.md # Pipeline determinista E1-E14, filtro Kalman y RAG 3 capas
+│   ├── 05_protocolo_experimental_y_validacion.md # Diseño cuasiexperimental C1, C2, C3 y métricas ML
+│   └── 06_manual_operacion_hmi_api_firmware.md # Operación HMI SCADA, calibración, API REST y ESP32
 ├── infrastructure/                 # CAPA DE PERSISTENCIA Y COMUNICACIÓN
 │   ├── persistence/                # RepositorioOperativo (SQLite WAL) y RepositorioConocimiento
 │   └── communication/              # SerialCommunicationManager (USB/COMx) y M2MBridge
