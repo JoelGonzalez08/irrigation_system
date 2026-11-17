@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from core.models import ZonaCultivo
+from core.models import PIMENTON, ZonaCultivo
 from core.strategies import (
     ContextoEvaluacion,
     DecisionRiego,
@@ -194,6 +194,22 @@ class ValidadorCuasiexperimental:
         )
         self.repositorio = repositorio
 
+    @classmethod
+    def para_pimenton_franco_arenoso(
+        cls,
+        repositorio: Optional[RepositorioOperativo] = None,
+    ) -> "ValidadorCuasiexperimental":
+        """Crea un ValidadorCuasiexperimental preconfigurado con el perfil oficial de Pimentón (Capsicum annuum) en Suelo Franco-Arenoso."""
+        zona_pimenton = PIMENTON.clonar(
+            zona_id="EXP-PIMENTON-01",
+            nombre_zona="Parcela Experimental Pimentón (Capsicum annuum) - Suelo Franco-Arenoso",
+            banda_optima_hmin=15.0,
+            banda_optima_hmax=18.0,
+            humedad_critica_hc=15.0,
+            humedad_objetivo_theta=16.5,
+        )
+        return cls(zona=zona_pimenton, repositorio=repositorio)
+
     def _generar_clima_sintetico(
         self,
         paso_index: int,
@@ -297,13 +313,19 @@ class ValidadorCuasiexperimental:
                 riego_aplicado = True
 
                 # Hidratación del suelo: aumento de humedad por inyección de agua
-                # Relación empírica: 1 s de bomba Q=25ml/s aporta aprox +0.95% de humedad
-                delta_hidratacion = duracion_riego * 0.95
-                humedad_actual = min(88.0, humedad_actual + delta_hidratacion)
+                if self.zona.h_max <= 25.0:
+                    delta_hidratacion = duracion_riego * 0.28
+                    humedad_actual = min(self.zona.theta_fc_pct, humedad_actual + delta_hidratacion)
+                else:
+                    # Relación empírica clásica: 1 s de bomba Q=25ml/s aporta aprox +0.95% de humedad
+                    delta_hidratacion = duracion_riego * 0.95
+                    humedad_actual = min(88.0, humedad_actual + delta_hidratacion)
             else:
                 # Pérdida hídrica por evapotranspiración en el intervalo dt
-                perdida_dt = tasa_secado * (paso_minutos / 60.0)
-                humedad_actual = max(10.0, humedad_actual - perdida_dt)
+                escala_secado = 0.18 if self.zona.h_max <= 25.0 else 1.0
+                perdida_dt = (tasa_secado * escala_secado) * (paso_minutos / 60.0)
+                min_suelo = self.zona.theta_wp_pct if self.zona.h_max <= 25.0 else 10.0
+                humedad_actual = max(min_suelo, humedad_actual - perdida_dt)
 
             todas_las_humedades.append(humedad_actual)
 
@@ -372,25 +394,31 @@ class ValidadorCuasiexperimental:
             f"paso {paso_minutos}min, H_ini={humedad_inicial}%)"
         )
 
+        es_franco_arenoso = self.zona.h_max <= 25.0
+        if es_franco_arenoso and humedad_inicial > 25.0:
+            humedad_inicial = 16.5
+
         # 1. Configurar Condición 1 (C1: Convencional Horario Fijo - 2 riegos diarios a las 06:00 y 18:00)
         c1_estrategia = estrategia_c1_custom or EstrategiaProgramadaHorario(
             ventanas=[(time(6, 0), time(6, 15)), (time(18, 0), time(18, 15))],
-            duracion_segundos=18,
-            volumen_ml_estimado=450.0
+            duracion_segundos=min(self.zona.t_max, 18),
+            volumen_ml_estimado=self.zona.calcular_volumen(min(self.zona.t_max, 18))
         )
 
-        # 2. Configurar Condición 2 (C2: Reactivo Umbral Crítico Hc = 40%)
+        # 2. Configurar Condición 2 (C2: Reactivo Umbral Crítico Hc)
         c2_estrategia = estrategia_c2_custom or EstrategiaUmbralFija(
             umbral_minimo=self.zona.hc,
-            duracion_segundos=15,
-            volumen_ml_estimado=375.0
+            duracion_segundos=min(self.zona.t_max, 15),
+            volumen_ml_estimado=self.zona.calcular_volumen(min(self.zona.t_max, 15))
         )
 
         # 3. Configurar Condición 3 (C3: Predictivo Inteligente con anticipación por dH/dt y/o RAG)
+        umbral_ant = (self.zona.h_min + 0.4) if es_franco_arenoso else 61.0
         c3_estrategia = estrategia_c3_custom or EstrategiaPredictiva(
             agente_predictivo=agente_predictivo_c3,
-            umbral_anticipacion_humedad=61.0,  # Prevenir descenso por debajo de Hmin=60%
-            tasa_desecacion_alerta=0.9
+            umbral_anticipacion_humedad=umbral_ant,
+            tasa_desecacion_alerta=0.75 if es_franco_arenoso else 0.9,
+            zona=self.zona if es_franco_arenoso else None,
         )
 
         # Simular idéntica trayectoria meteorológica para las 3 condiciones

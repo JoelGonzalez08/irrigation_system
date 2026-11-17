@@ -43,9 +43,15 @@ class AppSettings(BaseSettings):
     SERIAL_BAUDRATE: int = 115200
     SERIAL_TIMEOUT: float = 1.0
 
-    # API REST (Solo consulta - Sección 7.2)
+    # API REST (Solo consulta - Sección 7.2) y Seguridad Operativa
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
+    CORS_ORIGINS: str = Field(
+        default="http://localhost:8000,http://127.0.0.1:8000",
+        description="Orígenes permitidos para CORS en la API REST separados por coma"
+    )
+    HMI_OPERATOR_USER: str = Field(default="admin", description="Usuario operador de la estación HMI")
+    HMI_OPERATOR_PASSWORD: str = Field(default="riego2026", description="Clave de autorización de la estación HMI")
 
     # Coordenadas geográficas para Open-Meteo (Cartagena de Indias, UTB)
     GEO_LATITUDE: float = 10.3997

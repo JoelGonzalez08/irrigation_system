@@ -82,8 +82,13 @@ class EstrategiaPredictiva(EstrategiaRiego):
         # 3. Análisis heurístico de tendencias si el agente aún no está codificado/conectado
         if contexto.tasa_desecacion_estimada is not None and contexto.tasa_desecacion_estimada >= self.tasa_alerta:
             if contexto.humedad_suelo <= self.umbral_anticipacion:
-                duracion = min(self.zona.t_max, max(self.zona.t_min, 12)) if self.zona else 12
-                vol = self.zona.calcular_volumen(duracion) if self.zona else 300.0
+                if self.zona and self.zona.h_max <= 25.0:
+                    dur_opt, vol_opt = self.zona.calcular_dosis_optima(contexto.humedad_suelo)
+                    duracion = dur_opt if dur_opt > 0 else self.zona.t_min
+                    vol = vol_opt if vol_opt > 0 else self.zona.calcular_volumen(duracion)
+                else:
+                    duracion = min(self.zona.t_max, max(self.zona.t_min, 12)) if self.zona else 12
+                    vol = self.zona.calcular_volumen(duracion) if self.zona else 300.0
                 return DecisionRiego(
                     requiere_riego=True,
                     duracion_segundos=duracion,

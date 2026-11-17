@@ -7,10 +7,18 @@ lockout de protección contra fuerza bruta y compatibilidad total de interfaces.
 
 from __future__ import annotations
 
+import hmac
+import os
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
-DEMO_USER = "admin"
-DEMO_PASS = "riego2026"
+try:
+    from config import settings as _app_settings
+    DEMO_USER = os.environ.get("HMI_OPERATOR_USER") or getattr(_app_settings, "HMI_OPERATOR_USER", "admin")
+    DEMO_PASS = os.environ.get("HMI_OPERATOR_PASSWORD") or getattr(_app_settings, "HMI_OPERATOR_PASSWORD", "riego2026")
+except Exception:
+    DEMO_USER = os.environ.get("HMI_OPERATOR_USER", "admin")
+    DEMO_PASS = os.environ.get("HMI_OPERATOR_PASSWORD", "riego2026")
 
 MAX_INTENTOS = 3
 BLOQUEO_SEGUNDOS = 30
@@ -30,17 +38,19 @@ def sanitizar_usuario(usuario: str) -> str:
 class AuthService:
     """Servicio de autenticación desacoplado para la estación de control."""
 
-    def __init__(self, user: str = DEMO_USER, password: str = DEMO_PASS):
-        self._user = user
-        self._password = password
+    def __init__(self, user: Optional[str] = None, password: Optional[str] = None):
+        self._user = user if user is not None else (os.environ.get("HMI_OPERATOR_USER") or DEMO_USER)
+        self._password = password if password is not None else (os.environ.get("HMI_OPERATOR_PASSWORD") or DEMO_PASS)
 
     def validar(self, usuario: str, password: str) -> tuple[bool, str]:
-        """Retorna (ok, mensaje_error). Mensaje vacío si ok."""
+        """Retorna (ok, mensaje_error) utilizando comparación en tiempo constante (hmac.compare_digest)."""
         u = sanitizar_usuario(usuario or "")
         p = password or ""
         if not u or not p:
             return False, "Especifique usuario y contraseña de operador"
-        if u == self._user and p == self._password:
+        user_ok = hmac.compare_digest(u.encode("utf-8"), str(self._user).encode("utf-8"))
+        pass_ok = hmac.compare_digest(p.encode("utf-8"), str(self._password).encode("utf-8"))
+        if user_ok and pass_ok:
             return True, ""
         return False, "Credenciales no autorizadas"
 

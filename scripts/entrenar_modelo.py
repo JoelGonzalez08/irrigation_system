@@ -114,7 +114,11 @@ def main():
 
     zona_existente = repo.obtener_zona(zona_id)
     if not zona_existente:
-        zona = ZonaCultivo("Invernadero Experimental Lechuga", "Lactuca sativa L.", zona_id=zona_id)
+        zona = ZonaCultivo(
+            "Invernadero Experimental Pimentón (Capsicum annuum)",
+            "Capsicum annuum",
+            zona_id=zona_id,
+        )
         repo.guardar_o_actualizar_zona(zona)
 
     # 2. Asegurar datos (o forzar si se pasa el argumento o si la BD tiene datos antiguos)

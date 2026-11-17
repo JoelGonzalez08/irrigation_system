@@ -347,22 +347,22 @@ class ControladorRiego:
             and self.humedad_pre_riego is not None
             and self.ultimo_volumen_riego_ml is not None
         ):
+            delta_th = hum_suelo - self.humedad_pre_riego
             estado_resp = estado_respuesta_riego(
-                theta_pre=self.humedad_pre_riego,
-                theta_post=hum_suelo,
-                vol_ml=self.ultimo_volumen_riego_ml,
-                especie=self.zona.especie,
+                delta_theta=delta_th,
+                volumen_ml=self.ultimo_volumen_riego_ml,
+                zona=self.zona,
             )
             self.ultima_verificacion_post_riego = {
                 "theta_pre": round(self.humedad_pre_riego, 2),
                 "theta_post": round(hum_suelo, 2),
-                "delta_theta": round(hum_suelo - self.humedad_pre_riego, 2),
+                "delta_theta": round(delta_th, 2),
                 "volumen_ml": round(self.ultimo_volumen_riego_ml, 2),
                 "estado_respuesta": estado_resp,
             }
-            if estado_resp in ("SIN_RESPUESTA", "RESPUESTA_BAJA"):
+            if estado_resp in ("CANALIZACION_O_SONDA_AISLADA", "BAJA", "SIN_RESPUESTA", "RESPUESTA_BAJA"):
                 self.registrar_alerta_sensor(
-                    f"Respuesta post-riego anómala ({estado_resp}): dTheta={hum_suelo - self.humedad_pre_riego:+.2f}%"
+                    f"Respuesta post-riego anómala ({estado_resp}): dTheta={delta_th:+.2f}%"
                 )
             self.humedad_pre_riego = None
 

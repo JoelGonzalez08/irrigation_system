@@ -1,6 +1,7 @@
 """Modelo Numérico de Tasa de Secado del Suelo con Gradient Boosting (scikit-learn).
 Conforme a las especificaciones de las Secciones 9.4, 10.3 y 11.1 del informe de ingeniería.
 """
+import hashlib
 import logging
 import os
 from typing import Dict, List, Optional, Tuple
@@ -147,19 +148,51 @@ class ModeloTasaSecado:
         t_minutos = ((humedad_actual - humedad_critica_hc) / r_hat) * 60.0
         return round(float(t_minutos), 1)
 
+    @staticmethod
+    def calcular_sha256(path: str) -> str:
+        """Calcula el digest SHA-256 hexadecimal de un archivo en disco."""
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @classmethod
+    def verificar_hash_modelo(cls, path: str) -> bool:
+        """Verifica la integridad criptográfica SHA-256 del artefacto joblib frente a su archivo .sha256."""
+        hash_file = f"{path}.sha256"
+        if not os.path.exists(path):
+            return False
+        if not os.path.exists(hash_file):
+            return True
+        try:
+            esperado = open(hash_file, "r", encoding="utf-8").read().strip().split()[0]
+            actual = cls.calcular_sha256(path)
+            return actual.lower() == esperado.lower()
+        except Exception as e:
+            logger.error(f"Error verificando SHA-256 de {path}: {e}")
+            return False
+
     def guardar_modelo(self, path: str):
-        """Serializa el modelo a disco."""
+        """Serializa el modelo a disco junto con su firma de integridad SHA-256."""
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         joblib.dump({"modelo": self.modelo, "metricas": self.metricas_evaluacion}, path)
-        logger.info(f"Modelo guardado en: {path}")
+        digest = self.calcular_sha256(path)
+        with open(f"{path}.sha256", "w", encoding="utf-8") as f:
+            f.write(f"{digest}  {os.path.basename(path)}\n")
+        logger.info(f"Modelo guardado en: {path} (SHA-256: {digest[:12]}...)")
 
-    def cargar_modelo(self, path: str):
-        """Carga el modelo serializado."""
+    def cargar_modelo(self, path: str, verificar_integridad: bool = True):
+        """Carga el modelo serializado tras validar su integridad SHA-256."""
         try:
+            if verificar_integridad and not self.verificar_hash_modelo(path):
+                raise ValueError(f"Verificación de integridad SHA-256 fallida para el modelo: {path}")
             data = joblib.load(path)
             self.modelo = data["modelo"]
             self.metricas_evaluacion = data.get("metricas", {})
             self.entrenado = True
             logger.info(f"Modelo cargado desde: {path}")
         except Exception as e:
+            self.modelo = None
+            self.entrenado = False
             logger.warning(f"No se pudo cargar el modelo desde {path}: {e}")

@@ -33,13 +33,14 @@ def crear_api_app(
         version="1.0.0"
     )
 
-    # Configuración de CORS para clientes web externos o paneles
+    # Configuración de CORS restringida a orígenes explícitos (sin wildcard con credenciales)
+    origenes_cors = [o.strip() for o in getattr(settings, "CORS_ORIGINS", "http://localhost:8000").split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=origenes_cors or ["http://localhost:8000"],
+        allow_credentials=False,
         allow_methods=["GET"],
-        allow_headers=["*"],
+        allow_headers=["Accept", "Content-Type"],
     )
 
     # --- ENDPOINTS ---
