@@ -346,23 +346,24 @@ class ControladorRiego:
             "humedad_suelo" in telemetria
             and self.humedad_pre_riego is not None
             and self.ultimo_volumen_riego_ml is not None
+            and self.ultimo_volumen_riego_ml > 0
         ):
+            delta_theta = float(hum_suelo) - float(self.humedad_pre_riego)
             estado_resp = estado_respuesta_riego(
-                theta_pre=self.humedad_pre_riego,
-                theta_post=hum_suelo,
-                vol_ml=self.ultimo_volumen_riego_ml,
-                especie=self.zona.especie,
+                delta_theta=delta_theta,
+                volumen_ml=float(self.ultimo_volumen_riego_ml),
+                zona=self.zona,
             )
             self.ultima_verificacion_post_riego = {
                 "theta_pre": round(self.humedad_pre_riego, 2),
                 "theta_post": round(hum_suelo, 2),
-                "delta_theta": round(hum_suelo - self.humedad_pre_riego, 2),
+                "delta_theta": round(delta_theta, 2),
                 "volumen_ml": round(self.ultimo_volumen_riego_ml, 2),
                 "estado_respuesta": estado_resp,
             }
-            if estado_resp in ("SIN_RESPUESTA", "RESPUESTA_BAJA"):
+            if estado_resp in ("CANALIZACION_O_SONDA_AISLADA", "BAJA"):
                 self.registrar_alerta_sensor(
-                    f"Respuesta post-riego anómala ({estado_resp}): dTheta={hum_suelo - self.humedad_pre_riego:+.2f}%"
+                    f"Respuesta post-riego anómala ({estado_resp}): dTheta={delta_theta:+.2f}%"
                 )
             self.humedad_pre_riego = None
 
@@ -467,8 +468,14 @@ class ControladorRiego:
 
         # Si el motor predictivo conmutó a fallback convencional por error de inferencia, registrar estado transitorio
         if decision.estrategia == "FALLBACK_UMBRAL_CONVENCIONAL":
+            estado_previo = self.estado
             self.registrar_fallo_motor_predictivo(decision.motivo)
-            self._cambiar_estado(EstadoSistema.MODO_AUTOMATICO, "Continuando con fallback convencional Nivel 2")
+            destino = (
+                estado_previo
+                if estado_previo in (EstadoSistema.MODO_AUTOMATICO, EstadoSistema.MODO_DEGRADADO)
+                else EstadoSistema.MODO_AUTOMATICO
+            )
+            self._cambiar_estado(destino, "Continuando con fallback convencional Nivel 2")
 
         # Gobernanza Human-In-The-Loop (HITL): Si se requiere confirmación humana del operador
         if (
