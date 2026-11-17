@@ -566,7 +566,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
                 f"{temperatura:.1f} °C", COLORS["peach"] if estado_t == "ok" else COLORS["yellow"]
             )
             self.card_temperatura.actualizar_estado(estado_t)
-            self.card_temperatura.actualizar_detalle("Rango operativo DHT22 −40…80 °C")
+            self.card_temperatura.actualizar_detalle("Sensor AHT21+ENS160 (Compensado)")
             self.card_temperatura.actualizar_stats("Variable ambiental de apoyo")
 
         if humedad_ambiente is not None:
@@ -806,14 +806,15 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             eventos_por_id: Dict[str, dict] = {}
             if self.repositorio is not None:
                 for ev in self.repositorio.obtener_eventos_riego(self.zona.zona_id, limite=200):
-                    eventos_por_id[str(ev.get("evento_id") or id(ev))] = ev
+                    eid = str(ev.get("evento_id") or ev.get("id") or id(ev))
+                    eventos_por_id[eid] = ev
             for ev in self._eventos_sesion:
-                eid = str(ev.get("evento_id") or id(ev))
+                eid = str(ev.get("evento_id") or ev.get("id") or id(ev))
                 eventos_por_id.setdefault(eid, ev)
 
             eventos_hoy = [
                 ev for ev in eventos_por_id.values()
-                if (f := self._fecha_local(ev.get("fecha_hora"))) is not None and f.date() == hoy
+                if (f := self._fecha_local(ev.get("fecha_hora") or ev.get("hora_inicio"))) is not None and f.date() == hoy
             ]
             volumen = sum(float(ev.get("volumen_ml", 0.0)) for ev in eventos_hoy if ev.get("exitoso", 1))
             self.kpi_riegos.set_valor(str(len(eventos_hoy)), "eventos de hoy")
@@ -1000,8 +1001,32 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         )
 
     def _ejecutar_pulso_hitl(self, duracion_segundos: int):
-        if self.controlador and getattr(self.controlador, "actuador", None):
-            self.controlador.actuador.activar(duracion_segundos)
+        if not self.controlador:
+            return
+        if hasattr(self.controlador, "ejecutar_riego_aprobado_hitl"):
+            self.controlador.ejecutar_riego_aprobado_hitl(duracion_segundos)
+            return
+        if getattr(self.controlador, "actuador", None):
+            from core.models import EventoRiego
+            exito = self.controlador.actuador.activar(duracion_segundos)
+            if exito:
+                ahora = datetime.now(timezone.utc)
+                self.zona.registrar_riego(ahora)
+                evento = EventoRiego(
+                    zona_id=self.zona.zona_id,
+                    duracion_segundos=duracion_segundos,
+                    volumen_ml=self.zona.calcular_volumen(duracion_segundos),
+                    origen="HITL_APROBADO",
+                    hora_inicio=ahora,
+                    exitoso=True,
+                    motivo="Riego aprobado por supervisión humana (HITL) desde HMI",
+                )
+                if getattr(self.controlador, "on_evento_riego", None):
+                    try:
+                        self.controlador.on_evento_riego(evento)
+                    except Exception:
+                        pass
+                self.registrar_evento_riego_gui(evento.to_dict())
 
     def _obtener_o_crear_agente_rag(self):
         if self.agente_rag is not None:
@@ -1094,33 +1119,19 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
 def construir_agente_predictivo_integrado(repositorio: Optional[RepositorioOperativo] = None):
     """Fábrica compartida que ensambla RAGEngine, ArnesHerramientas y AgenteGeminiPredictivo."""
-    from config import settings
-    from core.services import AnalisisHistorico
-    from infrastructure.persistence import RepositorioConocimiento
-    from intelligence import (
-        AgenteGeminiPredictivo,
-        ArnesHerramientasAgente,
-        ModeloTasaSecado,
-        OpenMeteoClient,
-        RAGEngine,
-    )
+    from core.strategies.predictiva import construir_estrategia_predictiva_integrada
 
-    repo_op = repositorio or RepositorioOperativo(settings.DB_OPERATIVA_PATH)
-    repo_con = RepositorioConocimiento(settings.DB_CONOCIMIENTO_PATH)
-    rag = RAGEngine(repo_con)
-    rag.cargar_corpus_predeterminado()
-    arnes = ArnesHerramientasAgente(
-        rag_engine=rag,
-        analisis_historico=AnalisisHistorico(repo_op),
-        modelo_tasa_secado=ModeloTasaSecado(model_file_path=None),
-        weather_client=OpenMeteoClient(timeout_seconds=1.5),
-    )
-    return AgenteGeminiPredictivo(arnes_herramientas=arnes, repositorio_operativo=repo_op)
+    estrategia = construir_estrategia_predictiva_integrada(repositorio=repositorio)
+    return estrategia.agente_predictivo
 
 
 def construir_estrategia_predictiva_integrada(repositorio=None):
     """Construye la estrategia predictiva lista para conectar con la capa cognitiva."""
-    return EstrategiaPredictiva(agente_predictivo=construir_agente_predictivo_integrado(repositorio))
+    from core.strategies.predictiva import (
+        construir_estrategia_predictiva_integrada as _construir_estrategia_core,
+    )
+
+    return _construir_estrategia_core(repositorio=repositorio)
 
 
 def lanzar_panel_hmi(

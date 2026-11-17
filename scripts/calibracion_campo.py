@@ -139,7 +139,7 @@ def main():
         desea_bomba = input("¿Deseas activar la bomba durante 5 segundos para calibrar el caudal? (S/n): ").strip().lower()
         if desea_bomba != "n":
             print("Activando bomba durante 5 segundos...")
-            comando = json.dumps({"accion": "REGAR", "duracion_segundos": 5, "origen": "CALIBRADOR"}) + "\n"
+            comando = json.dumps({"accion": "ACTIVAR_RIEGO", "duracion_segundos": 5, "origen": "CALIBRADOR"}) + "\n"
             ser.write(comando.encode("utf-8"))
             ser.flush()
             time.sleep(5.5)
