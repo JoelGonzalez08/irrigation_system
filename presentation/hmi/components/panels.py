@@ -115,6 +115,7 @@ class ControlPanelWidget(QtWidgets.QGroupBox):
         self.lbl_volumen_estimado.setObjectName("cardStats")
         controles.addWidget(self.lbl_volumen_estimado)
         self.actualizar_volumen_estimado()
+        self.spin_duracion_manual.valueChanged.connect(lambda _: self.actualizar_volumen_estimado())
 
         self.btn_regar_manual = QtWidgets.QPushButton("Regar ahora")
         self.btn_regar_manual.setEnabled(False)

@@ -249,7 +249,8 @@ class TelemetryTabWidget(QtWidgets.QGroupBox):
         if valores:
             v_min = min(valores)
             v_max = max(valores)
-            base_min = max(0.0, min(base_min, v_min - 2.5))
+            # Margen bajo el 0 % para que una lectura de 0 no quede pegada al borde del gráfico
+            base_min = max(-2.0, min(base_min, v_min - 2.5))
             base_max = min(100.0, max(base_max, v_max + 3.5))
         return base_min, base_max
 

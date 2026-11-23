@@ -100,6 +100,26 @@ def test_controlador_riego_manual(controlador_setup):
     assert controlador.subestado_manual == SubestadoManual.ESPERANDO_COMANDO
 
 
+def test_riego_manual_termina_solo_al_cumplir_su_duracion(controlador_setup):
+    """El riego manual deja de figurar como activo cuando pasa su duración (el nodo corta la bomba solo)."""
+    from datetime import datetime, timedelta, timezone
+
+    controlador, _ = controlador_setup
+    controlador.alternar_modo(modo_manual=True)
+    assert controlador.ejecutar_ciclo_riego_manual(duracion_segundos=5) is True
+
+    # Recién iniciado: sigue activo
+    estado = controlador.obtener_estado_completo()
+    assert estado["estado_riego"] is True and estado["bomba_activa"] is True
+
+    # Simular que ya pasaron 6 s desde el inicio del pulso de 5 s
+    controlador.actuador.inicio_ultimo_riego = datetime.now(timezone.utc) - timedelta(seconds=6)
+    estado = controlador.obtener_estado_completo()
+    assert estado["estado_riego"] is False
+    assert estado["bomba_activa"] is False
+    assert controlador.subestado_manual == SubestadoManual.ESPERANDO_COMANDO
+
+
 def test_parada_de_emergencia(controlador_setup):
     """Verifica el bloqueo absoluto ante una Parada de Emergencia."""
     controlador, _ = controlador_setup

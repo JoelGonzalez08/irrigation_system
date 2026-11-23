@@ -65,6 +65,22 @@ class Actuador:
         logger.info(f"Actuador {self.actuador_id} apagado.")
         return True
 
+    def expirar_si_corresponde(self) -> bool:
+        """Marca el actuador como apagado cuando ya pasó la duración programada.
+
+        El nodo de campo corta la bomba por su cuenta al terminar el pulso; aquí solo se
+        refleja ese corte en el estado (no se envía ningún comando). Retorna True si expiró.
+        """
+        if not self.estado_actual or self.inicio_ultimo_riego is None or self.duracion_programada <= 0:
+            return False
+        transcurrido = (datetime.now(timezone.utc) - self.inicio_ultimo_riego).total_seconds()
+        if transcurrido < self.duracion_programada:
+            return False
+        self.estado_actual = False
+        self.duracion_programada = 0
+        logger.info(f"Actuador {self.actuador_id}: pulso finalizado por tiempo.")
+        return True
+
     def obtener_estado(self) -> bool:
         """Retorna el estado operativo actual del actuador (True=Activo, False=Inactivo)."""
         return self.estado_actual
