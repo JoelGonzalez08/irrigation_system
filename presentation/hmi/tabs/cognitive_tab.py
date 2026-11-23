@@ -1,26 +1,46 @@
-"""Pestaña 2 de la HMI: Auditoría Cognitiva RAG, Simulación de Flujo y Gobernanza HITL."""
+"""Pestaña "Asistente" de la HMI: preguntas al asistente RAG, aprobación HITL y simulación de escenarios.
+
+Diseño: primero la pregunta y la respuesta en lenguaje claro; el detalle técnico
+(fórmulas FAO-56, diagnóstico y fuentes) y el simulador de escenarios quedan plegados.
+"""
 
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 try:
     from ..components.widgets import StatusBadge
     from ..report_formatter import generar_reporte_interactivo_html, resolver_fragmentos_rag
-    from ..theme import COLORS, FONT_FAMILY, MONO_FONT_FAMILY
+    from ..theme import COLORS, FONT_FAMILY
 except ImportError:
     from presentation.hmi.components.widgets import StatusBadge
     from presentation.hmi.report_formatter import (
         generar_reporte_interactivo_html,
         resolver_fragmentos_rag,
     )
-    from presentation.hmi.theme import COLORS, FONT_FAMILY, MONO_FONT_FAMILY
+    from presentation.hmi.theme import COLORS, FONT_FAMILY
+
+
+PREGUNTA_POR_QUE = "¿Por qué no regó el sistema?"
+PREGUNTA_CUANDO_CUANTO = (
+    "¿Cada cuánto se debe regar y cuánta agua se debe aplicar a este cultivo según FAO-56, "
+    "la tasa de secado y las condiciones actuales de telemetría?"
+)
+
+# Texto técnico de la insignia de estado -> frase para el operador
+_ESTADOS_LEGIBLES = (
+    ("ESPERANDO HITL", "Esperando tu aprobación"),
+    ("HITL APROBADO", "Riego aprobado"),
+    ("HITL RECHAZADO", "Propuesta rechazada"),
+    ("AUDITORÍA", "Cálculos mostrados"),
+    ("LISTO", "Listo para responder"),
+)
 
 
 class CognitiveAuditTabWidget(QtWidgets.QWidget):
-    """Encapsula consultas RAG, simulador de 4 etapas, auditoría FAO-56 y tarjetas HITL."""
+    """Consultas al asistente, evaluación del estado actual, tarjeta HITL y simulador de escenarios."""
 
     def __init__(
         self,
@@ -44,148 +64,83 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
         self._notificar_fn = notificar_fn
         self._log_fn = log_fn
         self._ticket_hitl_activo_id: Optional[str] = None
+        self._ultimo_reporte: Optional[Dict[str, Any]] = None
+        self._detalle_forzado = False
 
         self._construir_ui()
         self._conectar_eventos()
 
+    # ------------------------------------------------------------------ UI
     def _construir_ui(self):
-        estado_inicial = self._estado_vivo_fn()
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setContentsMargins(14, 12, 14, 10)
         layout.setSpacing(8)
 
-        # 1. Buscador / Consultor en Lenguaje Natural
+        # 1. Pregunta
         barra_consulta = QtWidgets.QHBoxLayout()
         barra_consulta.setSpacing(8)
         self.txt_pregunta_rag = QtWidgets.QLineEdit()
-        self.txt_pregunta_rag.setPlaceholderText(
-            "Escriba una consulta agronómica u operativa (ej. ¿Cada cuánto regar y cuánta agua aplicar? ¿Por qué no regó?)..."
-        )
-        self.txt_pregunta_rag.setMinimumHeight(34)
+        self.txt_pregunta_rag.setPlaceholderText("Escribe tu pregunta sobre el riego o el cultivo…")
+        self.txt_pregunta_rag.setMinimumHeight(36)
         self.txt_pregunta_rag.setStyleSheet(
-            f"QLineEdit {{ font-size: 12px; padding: 6px 12px; background-color: {COLORS['mantle']}; border: 1px solid {COLORS['surface2']}; border-radius: 5px; }}"
+            f"QLineEdit {{ font-size: 13px; padding: 6px 12px; background-color: {COLORS['mantle']}; "
+            f"border: 1px solid {COLORS['surface2']}; border-radius: 6px; }}"
             f"QLineEdit:focus {{ border: 1px solid {COLORS['blue']}; background-color: {COLORS['surface']}; }}"
         )
         barra_consulta.addWidget(self.txt_pregunta_rag, 1)
 
-        self.btn_consultar_rag = QtWidgets.QPushButton("Consultar RAG")
+        self.btn_consultar_rag = QtWidgets.QPushButton("Preguntar")
         self.btn_consultar_rag.setObjectName("btnPrimario")
-        self.btn_consultar_rag.setMinimumHeight(34)
-        self.btn_consultar_rag.setMinimumWidth(135)
+        self.btn_consultar_rag.setMinimumHeight(36)
+        self.btn_consultar_rag.setMinimumWidth(110)
         barra_consulta.addWidget(self.btn_consultar_rag)
         layout.addLayout(barra_consulta)
 
-        # 2. Barra Interactiva de Simulación y Acciones Rápidas
-        marco_sim = QtWidgets.QFrame()
-        marco_sim.setObjectName("metricCard")
-        marco_sim.setStyleSheet(
-            f"QFrame#metricCard {{ background-color: {COLORS['mantle']}; border: 1px solid {COLORS['surface1']}; border-radius: 6px; }}"
-        )
-        fila_sim = QtWidgets.QHBoxLayout(marco_sim)
-        fila_sim.setContentsMargins(10, 6, 10, 6)
-        fila_sim.setSpacing(6)
+        # 2. Sugerencias (sustituyen a la antigua barra de botones técnicos)
+        fila_chips = QtWidgets.QHBoxLayout()
+        fila_chips.setSpacing(6)
+        lbl_sug = QtWidgets.QLabel("Prueba:")
+        lbl_sug.setObjectName("cardDetalle")
+        fila_chips.addWidget(lbl_sug)
 
-        lbl_sim = QtWidgets.QLabel("ESCENARIO:")
-        lbl_sim.setStyleSheet(f"color: {COLORS['subtext']}; font-weight: 700; font-size: 10px; letter-spacing: 0.5px;")
-        fila_sim.addWidget(lbl_sim)
+        def _chip(texto: str, ayuda: str) -> QtWidgets.QPushButton:
+            b = QtWidgets.QPushButton(texto)
+            b.setObjectName("chip")
+            b.setCursor(QtCore.Qt.PointingHandCursor)
+            b.setToolTip(ayuda)
+            fila_chips.addWidget(b)
+            return b
 
-        self.spin_sim_humedad = QtWidgets.QDoubleSpinBox()
-        self.spin_sim_humedad.setRange(5.0, 45.0)
-        self.spin_sim_humedad.setSingleStep(0.5)
-        self.spin_sim_humedad.setValue(14.6)
-        self.spin_sim_humedad.setPrefix("θ ")
-        self.spin_sim_humedad.setSuffix(" %")
-        self.spin_sim_humedad.setToolTip("Humedad volumétrica del suelo a evaluar en el motor determinista")
-        fila_sim.addWidget(self.spin_sim_humedad)
+        self.btn_evaluar_rag_ahora = _chip("¿Debo regar ahora?", "Evalúa el estado actual con las lecturas del sensor")
+        self.btn_prescribir_riego = _chip("¿Cuándo y cuánto regar?", "Frecuencia y cantidad de agua según FAO-56")
+        self.btn_por_que = _chip("¿Por qué no regó?", "Explica la última decisión del sistema")
+        self.btn_auditar_formulas = _chip("Ver los cálculos", "Muestra las fórmulas FAO-56 con los datos actuales")
+        fila_chips.addStretch(1)
+        layout.addLayout(fila_chips)
 
-        self.spin_sim_temp = QtWidgets.QDoubleSpinBox()
-        self.spin_sim_temp.setRange(15.0, 44.0)
-        self.spin_sim_temp.setSingleStep(0.5)
-        self.spin_sim_temp.setValue(31.5)
-        self.spin_sim_temp.setPrefix("T ")
-        self.spin_sim_temp.setSuffix(" °C")
-        self.spin_sim_temp.setToolTip("Temperatura ambiente de invernadero")
-        fila_sim.addWidget(self.spin_sim_temp)
-
-        self.spin_sim_hr = QtWidgets.QDoubleSpinBox()
-        self.spin_sim_hr.setRange(20.0, 95.0)
-        self.spin_sim_hr.setSingleStep(2.0)
-        self.spin_sim_hr.setValue(56.0)
-        self.spin_sim_hr.setPrefix("HR ")
-        self.spin_sim_hr.setSuffix(" %")
-        self.spin_sim_hr.setToolTip("Humedad relativa del aire")
-        fila_sim.addWidget(self.spin_sim_hr)
-
-        self.combo_sim_sonda = QtWidgets.QComboBox()
-        self.combo_sim_sonda.addItems(["Sonda OK", "SONDA_SOSPECHOSA (HITL)"])
-        self.combo_sim_sonda.setToolTip("Simular estado instrumental de la sonda capacitiva")
-        fila_sim.addWidget(self.combo_sim_sonda)
-
-        self.btn_simular_escenario = QtWidgets.QPushButton("Simular Flujo")
-        self.btn_simular_escenario.setMinimumHeight(28)
-        self.btn_simular_escenario.setToolTip("Inyecta estos parámetros al motor determinista, valida fórmulas y consulta el RAG")
-        fila_sim.addWidget(self.btn_simular_escenario)
-
-        fila_sim.addStretch(1)
-
-        self.btn_evaluar_rag_ahora = QtWidgets.QPushButton("Flujo en Vivo")
-        self.btn_evaluar_rag_ahora.setMinimumHeight(28)
-        self.btn_evaluar_rag_ahora.setToolTip("Ejecuta el flujo completo con la telemetría actual de campo")
-        fila_sim.addWidget(self.btn_evaluar_rag_ahora)
-
-        self.btn_prescribir_riego = QtWidgets.QPushButton("¿Cuándo y Cuánto?")
-        self.btn_prescribir_riego.setObjectName("btnSecundario")
-        self.btn_prescribir_riego.setMinimumHeight(28)
-        self.btn_prescribir_riego.setToolTip("Prescripción agronómica de frecuencia y lámina de reposición")
-        fila_sim.addWidget(self.btn_prescribir_riego)
-
-        self.btn_auditar_formulas = QtWidgets.QPushButton("Fórmulas FAO-56")
-        self.btn_auditar_formulas.setObjectName("btnSecundario")
-        self.btn_auditar_formulas.setMinimumHeight(28)
-        self.btn_auditar_formulas.setToolTip("Desglose matemático certificado F01-F34")
-        fila_sim.addWidget(self.btn_auditar_formulas)
-
-        layout.addWidget(marco_sim)
-
-        # 3. Franja Compacta de Trazabilidad
-        cabecera = QtWidgets.QHBoxLayout()
-        cabecera.setSpacing(8)
-        self.lbl_agente_estado_badge = StatusBadge("NIVEL 3 · LISTO", "info")
-        self.lbl_agente_hallazgos_badge = StatusBadge("HALLAZGOS: NINGUNO", "neutral")
-        self.lbl_agente_citas_badge = StatusBadge("CITAS RAG: 0", "ok")
-        cabecera.addWidget(self.lbl_agente_estado_badge)
-        cabecera.addWidget(self.lbl_agente_hallazgos_badge)
-        cabecera.addWidget(self.lbl_agente_citas_badge)
-        cabecera.addStretch(1)
-        layout.addLayout(cabecera)
-
-        # 4. Tarjeta de Gobernanza Human-In-The-Loop (HITL)
+        # 3. Aprobación humana (HITL): solo visible cuando el asistente la pide
         self.card_hitl = QtWidgets.QFrame()
         self.card_hitl.setObjectName("metricCard")
         self.card_hitl.setStyleSheet(
             f"QFrame#metricCard {{ border: 2px solid {COLORS['yellow']}; background-color: {COLORS['mantle']}; border-radius: 6px; }}"
         )
         hitl_layout = QtWidgets.QVBoxLayout(self.card_hitl)
-        hitl_layout.setContentsMargins(12, 8, 12, 8)
+        hitl_layout.setContentsMargins(14, 10, 14, 10)
         hitl_layout.setSpacing(6)
-
-        self.lbl_hitl_titulo = QtWidgets.QLabel("[HITL] AUTORIZACIÓN OPERATIVA REQUERIDA")
-        self.lbl_hitl_titulo.setStyleSheet(f"font-weight: 800; font-size: 12px; color: {COLORS['yellow']}; font-family: {MONO_FONT_FAMILY};")
-        self.lbl_hitl_detalle = QtWidgets.QLabel(
-            "Sin propuestas retenidas. El sistema opera en régimen autónomo supervisado."
-        )
+        self.lbl_hitl_titulo = QtWidgets.QLabel("El asistente propone regar y necesita tu aprobación")
+        self.lbl_hitl_titulo.setStyleSheet(f"font-weight: 800; font-size: 13px; color: {COLORS['yellow']};")
+        self.lbl_hitl_detalle = QtWidgets.QLabel("")
         self.lbl_hitl_detalle.setWordWrap(True)
         hitl_layout.addWidget(self.lbl_hitl_titulo)
         hitl_layout.addWidget(self.lbl_hitl_detalle)
-
         hitl_btns = QtWidgets.QHBoxLayout()
         hitl_btns.setSpacing(8)
-        self.btn_aprobar_hitl = QtWidgets.QPushButton("Aprobar Orden de Riego")
+        self.btn_aprobar_hitl = QtWidgets.QPushButton("Aprobar riego")
         self.btn_aprobar_hitl.setObjectName("btnPrimario")
-        self.btn_aprobar_hitl.setMinimumHeight(30)
-        self.btn_rechazar_hitl = QtWidgets.QPushButton("Rechazar Propuesta")
+        self.btn_aprobar_hitl.setMinimumHeight(32)
+        self.btn_rechazar_hitl = QtWidgets.QPushButton("Rechazar")
         self.btn_rechazar_hitl.setObjectName("btnSecundario")
-        self.btn_rechazar_hitl.setMinimumHeight(30)
+        self.btn_rechazar_hitl.setMinimumHeight(32)
         hitl_btns.addWidget(self.btn_aprobar_hitl)
         hitl_btns.addWidget(self.btn_rechazar_hitl)
         hitl_btns.addStretch(1)
@@ -193,27 +148,90 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
         self.card_hitl.setVisible(False)
         layout.addWidget(self.card_hitl)
 
-        # 5. Visor Interactivo de Flujo Completo
+        # 4. Respuesta
         self.txt_respuesta_rag = QtWidgets.QTextEdit()
         self.txt_respuesta_rag.setReadOnly(True)
         self.txt_respuesta_rag.setStyleSheet(
             f"QTextEdit {{ font-family: {FONT_FAMILY}; font-size: 12px; background-color: {COLORS['crust']}; "
-            f"border: 1px solid {COLORS['surface1']}; border-radius: 6px; padding: 10px; }}"
+            f"border: 1px solid {COLORS['surface1']}; border-radius: 6px; padding: 12px; }}"
         )
-        self.txt_respuesta_rag.setHtml(
-            generar_reporte_interactivo_html(
-                zona=self.zona,
-                humedad=self.zona.theta_umbral_pct,
-                temperatura=estado_inicial["temperatura"],
-                humedad_ambiente=estado_inicial["humedad_ambiente"],
-                min_desde_riego=estado_inicial["min_desde_riego"],
-                calidad_sonda="OK",
-                titulo_operacion="FLUJO CIBERFÍSICO INTEGRADO · MOTOR DETERMINISTA + FÓRMULAS + RAG",
-                fragmentos_rag=[],
-                decision_obj=None,
-            )
-        )
+        self.txt_respuesta_rag.setHtml(self._html_bienvenida())
         layout.addWidget(self.txt_respuesta_rag, 1)
+
+        # 5. Pie: estado del asistente + opciones plegables
+        pie = QtWidgets.QHBoxLayout()
+        pie.setSpacing(10)
+        self.lbl_estado_agente = QtWidgets.QLabel("")
+        self.lbl_estado_agente.setObjectName("cardDetalle")
+        pie.addWidget(self.lbl_estado_agente, 1)
+
+        self.chk_detalle_tecnico = QtWidgets.QCheckBox("Mostrar detalle técnico")
+        self.chk_detalle_tecnico.setToolTip("Diagnóstico completo, fórmulas FAO-56 y fuentes consultadas")
+        pie.addWidget(self.chk_detalle_tecnico)
+
+        self.btn_toggle_simulador = QtWidgets.QPushButton("Probar un escenario")
+        self.btn_toggle_simulador.setObjectName("btnGhost")
+        self.btn_toggle_simulador.setCheckable(True)
+        self.btn_toggle_simulador.setToolTip("Evalúa valores hipotéticos de humedad y clima")
+        pie.addWidget(self.btn_toggle_simulador)
+        layout.addLayout(pie)
+
+        # 6. Simulador de escenarios (plegado)
+        self.marco_sim = QtWidgets.QFrame()
+        self.marco_sim.setObjectName("metricCard")
+        fila_sim = QtWidgets.QHBoxLayout(self.marco_sim)
+        fila_sim.setContentsMargins(10, 6, 10, 6)
+        fila_sim.setSpacing(8)
+
+        def _campo(etiqueta: str, widget: QtWidgets.QWidget):
+            widget.setMaximumWidth(170 if isinstance(widget, QtWidgets.QComboBox) else 105)
+            lbl = QtWidgets.QLabel(etiqueta)
+            lbl.setObjectName("cardDetalle")
+            fila_sim.addWidget(lbl)
+            fila_sim.addWidget(widget)
+
+        self.spin_sim_humedad = QtWidgets.QDoubleSpinBox()
+        self.spin_sim_humedad.setRange(5.0, 45.0)
+        self.spin_sim_humedad.setSingleStep(0.5)
+        self.spin_sim_humedad.setValue(14.6)
+        self.spin_sim_humedad.setSuffix(" %")
+        _campo("Suelo", self.spin_sim_humedad)
+
+        self.spin_sim_temp = QtWidgets.QDoubleSpinBox()
+        self.spin_sim_temp.setRange(15.0, 44.0)
+        self.spin_sim_temp.setSingleStep(0.5)
+        self.spin_sim_temp.setValue(31.5)
+        self.spin_sim_temp.setSuffix(" °C")
+        _campo("Temperatura", self.spin_sim_temp)
+
+        self.spin_sim_hr = QtWidgets.QDoubleSpinBox()
+        self.spin_sim_hr.setRange(20.0, 95.0)
+        self.spin_sim_hr.setSingleStep(2.0)
+        self.spin_sim_hr.setValue(56.0)
+        self.spin_sim_hr.setSuffix(" %")
+        _campo("Aire", self.spin_sim_hr)
+
+        self.combo_sim_sonda = QtWidgets.QComboBox()
+        self.combo_sim_sonda.addItem("Normal", "OK")
+        self.combo_sim_sonda.addItem("Sospechosa (pide aprobación)", "ADVERTENCIA")
+        _campo("Sonda", self.combo_sim_sonda)
+
+        fila_sim.addStretch(1)
+        self.btn_simular_escenario = QtWidgets.QPushButton("Evaluar")
+        self.btn_simular_escenario.setMinimumHeight(28)
+        self.btn_simular_escenario.setToolTip("Evalúa estos valores sin tocar el riego real")
+        fila_sim.addWidget(self.btn_simular_escenario)
+        self.marco_sim.setVisible(False)
+        layout.addWidget(self.marco_sim)
+
+        # Insignias técnicas: se conservan como estado interno (API y pruebas) pero no se muestran;
+        # el pie resume su contenido en lenguaje claro.
+        self.lbl_agente_estado_badge = StatusBadge("NIVEL 3 · LISTO", "info", self)
+        self.lbl_agente_hallazgos_badge = StatusBadge("HALLAZGOS: NINGUNO", "neutral", self)
+        self.lbl_agente_citas_badge = StatusBadge("CITAS RAG: 0", "ok", self)
+        for badge in (self.lbl_agente_estado_badge, self.lbl_agente_hallazgos_badge, self.lbl_agente_citas_badge):
+            badge.setVisible(False)
+        self._refrescar_estado_agente()
 
     def _conectar_eventos(self):
         self.btn_consultar_rag.clicked.connect(self.consultar_rag)
@@ -221,10 +239,60 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
         self.btn_prescribir_riego.clicked.connect(self.prescribir_riego)
         self.btn_auditar_formulas.clicked.connect(self.auditar_formulas)
         self.btn_evaluar_rag_ahora.clicked.connect(lambda: self.ejecutar_flujo_completo(registrar_log=True))
+        self.btn_por_que.clicked.connect(self.preguntar_por_que)
         self.btn_simular_escenario.clicked.connect(self.simular_escenario)
         self.btn_aprobar_hitl.clicked.connect(self.aprobar_hitl)
         self.btn_rechazar_hitl.clicked.connect(self.rechazar_hitl)
+        self.chk_detalle_tecnico.toggled.connect(lambda _: self._renderizar_reporte())
+        self.btn_toggle_simulador.toggled.connect(self.marco_sim.setVisible)
 
+    # ------------------------------------------------------------ helpers
+    @staticmethod
+    def _html_bienvenida() -> str:
+        return (
+            f"<div style='font-family:{FONT_FAMILY}; color:{COLORS['subtext']}; font-size:13px; line-height:1.6;'>"
+            f"<div style='color:{COLORS['text']}; font-size:15px; font-weight:700;'>Hola, ¿en qué te ayudo?</div>"
+            f"Escribe una pregunta o elige una sugerencia de arriba. El asistente usa las lecturas actuales "
+            f"del sensor y la guía FAO-56 para decirte <b>si hace falta regar, cuándo y cuánta agua</b>."
+            f"</div>"
+        )
+
+    def _set_badge(self, badge: StatusBadge, texto: str, nivel: str):
+        badge.set_nivel(texto, nivel)
+        self._refrescar_estado_agente()
+
+    def _refrescar_estado_agente(self):
+        """Resume las insignias técnicas en una línea legible."""
+        estado_txt = self.lbl_agente_estado_badge.text()
+        estado = "Última evaluación lista"
+        for clave, legible in _ESTADOS_LEGIBLES:
+            if clave in estado_txt:
+                estado = legible
+                break
+        partes = [estado]
+        citas = self.lbl_agente_citas_badge.text().replace("CITAS RAG:", "").strip()
+        if citas.isdigit() and int(citas) > 0:
+            partes.append(f"{citas} fuente{'s' if int(citas) != 1 else ''} consultada{'s' if int(citas) != 1 else ''}")
+        hallazgos = self.lbl_agente_hallazgos_badge.text().replace("HALLAZGOS:", "").strip()
+        if hallazgos and hallazgos != "NINGUNO":
+            partes.append(f"Atención: {hallazgos.replace('_', ' ').lower()}")
+        self.lbl_estado_agente.setText("  ·  ".join(partes))
+
+    def _mostrar_reporte(self, forzar_detalle: bool = False, **kwargs):
+        """Guarda los parámetros del informe y lo pinta; el detalle técnico depende de la casilla."""
+        self._ultimo_reporte = kwargs
+        self._detalle_forzado = forzar_detalle
+        self._renderizar_reporte()
+
+    def _renderizar_reporte(self):
+        if not self._ultimo_reporte:
+            return
+        detalle = self._detalle_forzado or self.chk_detalle_tecnico.isChecked()
+        self.txt_respuesta_rag.setHtml(
+            generar_reporte_interactivo_html(incluir_detalle=detalle, **self._ultimo_reporte)
+        )
+
+    # ------------------------------------------------------------ acciones
     def ejecutar_flujo_completo(
         self,
         humedad_override: Optional[float] = None,
@@ -232,6 +300,7 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
         hr_override: Optional[float] = None,
         calidad_sonda: str = "OK",
         registrar_log: bool = True,
+        titulo: str = "Evaluación con las lecturas actuales",
     ):
         agente = self._obtener_agente_fn()
         estado = self._estado_vivo_fn()
@@ -262,7 +331,7 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
 
         frags_detalle = resolver_fragmentos_rag(agente, citas_ids)
         total_citas = max(len(citas_ids), len(frags_detalle))
-        self.lbl_agente_citas_badge.set_nivel(f"CITAS RAG: {total_citas}", "ok" if total_citas else "neutral")
+        self._set_badge(self.lbl_agente_citas_badge, f"CITAS RAG: {total_citas}", "ok" if total_citas else "neutral")
 
         if decision is not None and getattr(decision, "modo_ejecucion", "AUTONOMO") == "REQUIERE_APROBACION_HUMANA":
             self.mostrar_tarjeta_hitl(
@@ -275,23 +344,22 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
             )
         elif decision is not None:
             nivel_badge = "ok" if decision.requiere_riego else "info"
-            self.lbl_agente_estado_badge.set_nivel(f"NIVEL 3 · {decision.estrategia}", nivel_badge)
+            self._set_badge(self.lbl_agente_estado_badge, f"NIVEL 3 · {decision.estrategia}", nivel_badge)
 
-        html_reporte = generar_reporte_interactivo_html(
+        self._mostrar_reporte(
             zona=self.zona,
             humedad=hum,
             temperatura=temp,
             humedad_ambiente=hr,
             min_desde_riego=estado["min_desde_riego"],
             calidad_sonda=calidad_sonda,
-            titulo_operacion="FLUJO COMPLETO DE ANÁLISIS CIBERFÍSICO",
+            titulo_operacion=titulo,
             fragmentos_rag=frags_detalle,
             decision_obj=decision,
         )
-        self.txt_respuesta_rag.setHtml(html_reporte)
         if registrar_log:
             self._log_fn(
-                f"Flujo ciberfísico evaluado (θ={hum:.1f}%, T={temp:.1f}°C, HR={hr:.0f}%, Sonda={calidad_sonda}).",
+                f"Asistente: evaluación (θ={hum:.1f}%, T={temp:.1f}°C, HR={hr:.0f}%, sonda={calidad_sonda}).",
                 "SISTEMA",
                 "info",
             )
@@ -300,8 +368,7 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
         hum_sim = float(self.spin_sim_humedad.value())
         temp_sim = float(self.spin_sim_temp.value())
         hr_sim = float(self.spin_sim_hr.value())
-        sonda_txt = self.combo_sim_sonda.currentText()
-        calidad = "ADVERTENCIA" if "SOSPECHOSA" in sonda_txt else "OK"
+        calidad = str(self.combo_sim_sonda.currentData() or "OK")
 
         self._inyectar_simulacion_fn(hum_sim, temp_sim, hr_sim, calidad)
         self.ejecutar_flujo_completo(
@@ -310,8 +377,9 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
             hr_override=hr_sim,
             calidad_sonda=calidad,
             registrar_log=True,
+            titulo=f"Escenario simulado: suelo {hum_sim:.1f} %, {temp_sim:.1f} °C, aire {hr_sim:.0f} %",
         )
-        self._notificar_fn(f"Escenario simulado: θ={hum_sim:.1f}%, T={temp_sim:.1f}°C", "info", 3200)
+        self._notificar_fn(f"Escenario evaluado: suelo {hum_sim:.1f} %, {temp_sim:.1f} °C", "info", 3200)
 
     def _contexto_actual(self):
         from core.strategies.base import ContextoEvaluacion
@@ -333,17 +401,19 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
         resultado = agente.responder_consulta_operativa(pregunta, contexto=ctx, zona=self.zona)
         self.mostrar_respuesta_rag(resultado)
 
+    def preguntar_por_que(self):
+        self.txt_pregunta_rag.setText(PREGUNTA_POR_QUE)
+        self.consultar_rag()
+
     def prescribir_riego(self):
         agente = self._obtener_agente_fn()
         if agente is None:
             return
         ctx, _ = self._contexto_actual()
-        pregunta = (
-            "¿Cada cuánto se debe regar y cuánta agua se debe aplicar a este cultivo según FAO-56, "
-            "la tasa de secado y las condiciones actuales de telemetría?"
-        )
-        self.txt_pregunta_rag.setText(pregunta)
-        resultado = agente.responder_consulta_operativa(pregunta, contexto=ctx, zona=self.zona)
+        self.txt_pregunta_rag.setText("¿Cuándo y cuánta agua debo aplicar?")
+        resultado = agente.responder_consulta_operativa(PREGUNTA_CUANDO_CUANTO, contexto=ctx, zona=self.zona)
+        if isinstance(resultado, dict):
+            resultado = {**resultado, "pregunta": "¿Cuándo y cuánta agua debo aplicar?"}
         self.mostrar_respuesta_rag(resultado)
         self._cambiar_a_tab_fn()
 
@@ -361,32 +431,32 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
             fragmentos_detalle=auditoria.get("fragmentos_detalle"),
             consulta_fallback="Saxton Rawls 2006 suelo franco arenoso TAW RAW FAO-56 ecuaciones F03 F04 F28",
         )
-        self.lbl_agente_citas_badge.set_nivel(f"CITAS RAG: {len(citas)}", "ok" if citas else "neutral")
-        self.lbl_agente_estado_badge.set_nivel("NIVEL 3 · AUDITORÍA", "info")
-        html_reporte = generar_reporte_interactivo_html(
+        self._set_badge(self.lbl_agente_citas_badge, f"CITAS RAG: {len(citas)}", "ok" if citas else "neutral")
+        self._set_badge(self.lbl_agente_estado_badge, "NIVEL 3 · AUDITORÍA", "info")
+        self._mostrar_reporte(
+            forzar_detalle=True,
             zona=self.zona,
             humedad=hum,
             temperatura=estado["temperatura"],
             humedad_ambiente=estado["humedad_ambiente"],
             min_desde_riego=estado["min_desde_riego"],
             calidad_sonda="OK",
-            titulo_operacion="Auditoría Matemática Certificada · FAO-56 & Saxton-Rawls 2006",
+            titulo_operacion="Auditoría Matemática de las fórmulas FAO-56 y Saxton-Rawls",
             resumen_formulas_extra=auditoria.get("resumen_markdown", ""),
             fragmentos_rag=frags_det,
         )
-        self.txt_respuesta_rag.setHtml(html_reporte)
-        self._log_fn("Auditoría matemática de fórmulas ejecutada en el panel cognitivo.", "SISTEMA", "info")
+        self._log_fn("Asistente: cálculos FAO-56 mostrados.", "SISTEMA", "info")
 
     def mostrar_respuesta_rag(self, resultado: dict):
         if not isinstance(resultado, dict):
             return
         hallazgos = resultado.get("hallazgos", [])
         citas = resultado.get("fragmentos_citados", [])
-        self.lbl_agente_citas_badge.set_nivel(f"CITAS RAG: {len(citas)}", "ok" if citas else "neutral")
+        self._set_badge(self.lbl_agente_citas_badge, f"CITAS RAG: {len(citas)}", "ok" if citas else "neutral")
         if hallazgos:
-            self.lbl_agente_hallazgos_badge.set_nivel(f"HALLAZGOS: {', '.join(hallazgos[:2])}", "warn")
+            self._set_badge(self.lbl_agente_hallazgos_badge, f"HALLAZGOS: {', '.join(hallazgos[:2])}", "warn")
         else:
-            self.lbl_agente_hallazgos_badge.set_nivel("HALLAZGOS: NINGUNO", "neutral")
+            self._set_badge(self.lbl_agente_hallazgos_badge, "HALLAZGOS: NINGUNO", "neutral")
 
         estado = self._estado_vivo_fn()
         frags_det = resolver_fragmentos_rag(
@@ -395,30 +465,31 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
             fragmentos_detalle=resultado.get("fragmentos_detalle"),
             consulta_fallback=str(resultado.get("pregunta", "")),
         )
-        html_final = generar_reporte_interactivo_html(
+        self._mostrar_reporte(
             zona=self.zona,
             humedad=estado["humedad"],
             temperatura=estado["temperatura"],
             humedad_ambiente=estado["humedad_ambiente"],
             min_desde_riego=estado["min_desde_riego"],
             calidad_sonda="OK",
-            titulo_operacion="DIAGNÓSTICO Y PRESCRIPCIÓN DEL CONSULTOR RAG",
+            titulo_operacion="Respuesta del asistente",
             pregunta_usuario=str(resultado.get("pregunta", "")),
             explicacion_extra=str(resultado.get("explicacion", "")),
             fragmentos_rag=frags_det,
         )
-        self.txt_respuesta_rag.setHtml(html_final)
 
     def mostrar_tarjeta_hitl(self, payload: dict):
         self._ticket_hitl_activo_id = payload.get("ticket_id")
-        self.lbl_agente_estado_badge.set_nivel("NIVEL 3 · ESPERANDO HITL", "warn")
+        self._set_badge(self.lbl_agente_estado_badge, "NIVEL 3 · ESPERANDO HITL", "warn")
         self.lbl_hitl_detalle.setText(
-            f"Ticket {self._ticket_hitl_activo_id}: {payload.get('motivo', '')} · "
-            f"Propuesta: {payload.get('duracion_segundos', 0)} s ({payload.get('volumen_ml', 0.0):.1f} ml)."
+            f"Propuesta: regar {payload.get('duracion_segundos', 0)} s "
+            f"(≈ {payload.get('volumen_ml', 0.0):.0f} mL).\n"
+            f"Motivo: {payload.get('motivo', '')}\n"
+            f"Ticket {self._ticket_hitl_activo_id}"
         )
         self.card_hitl.setVisible(True)
         self._cambiar_a_tab_fn()
-        self._notificar_fn("Se requiere aprobación humana (HITL) en Auditoría Cognitiva", "warn", 4500)
+        self._notificar_fn("El asistente necesita tu aprobación para regar", "warn", 4500)
 
     def aprobar_hitl(self):
         agente = self._obtener_agente_fn()
@@ -437,8 +508,8 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
                 self._ejecutar_actuador_hitl_fn(decision.duracion_segundos)
         self.card_hitl.setVisible(False)
         self._ticket_hitl_activo_id = None
-        self.lbl_agente_estado_badge.set_nivel("NIVEL 3 · HITL APROBADO", "ok")
-        self._notificar_fn("Propuesta HITL aprobada y pulso ejecutado", "ok", 3200)
+        self._set_badge(self.lbl_agente_estado_badge, "NIVEL 3 · HITL APROBADO", "ok")
+        self._notificar_fn("Riego aprobado y ejecutado", "ok", 3200)
 
     def rechazar_hitl(self):
         agente = self._obtener_agente_fn()
@@ -450,6 +521,6 @@ class CognitiveAuditTabWidget(QtWidgets.QWidget):
             )
         self.card_hitl.setVisible(False)
         self._ticket_hitl_activo_id = None
-        self.lbl_agente_estado_badge.set_nivel("NIVEL 3 · HITL RECHAZADO", "neutral")
+        self._set_badge(self.lbl_agente_estado_badge, "NIVEL 3 · HITL RECHAZADO", "neutral")
         self._log_fn("Ticket HITL rechazado por el operador.", "SISTEMA", "warn")
-        self._notificar_fn("Propuesta HITL rechazada", "info", 3200)
+        self._notificar_fn("Propuesta rechazada", "info", 3200)

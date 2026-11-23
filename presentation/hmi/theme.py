@@ -383,6 +383,19 @@ def construir_estilo() -> str:
             background-color: {c['surface2']};
             color: {c['text']};
         }}
+        QPushButton#chip {{
+            background-color: {c['surface']};
+            color: {c['text']};
+            border: 1px solid {c['surface2']};
+            border-radius: 13px;
+            padding: 5px 12px;
+            font-size: 11px;
+            font-weight: 600;
+        }}
+        QPushButton#chip:hover:!disabled {{
+            border-color: {c['blue']};
+            color: {c['blue']};
+        }}
         QPushButton#btnGhost {{
             background-color: transparent;
             color: {c['subtext']};

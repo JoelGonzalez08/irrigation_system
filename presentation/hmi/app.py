@@ -357,8 +357,8 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.tab_estrategias = StrategiesTabWidget(self.zona)
 
         self.tabs_centrales.addTab(self.tab_telemetria, "Gráfica en vivo")
-        self.tabs_centrales.addTab(self.tab_cognitiva, "Asistente y auditoría")
-        self.tabs_centrales.addTab(self.tab_estrategias, "Estrategias y fórmulas")
+        self.tabs_centrales.addTab(self.tab_cognitiva, "Asistente")
+        self.tabs_centrales.addTab(self.tab_estrategias, "Estrategias")
         return self.tabs_centrales
 
     def _crear_menus(self):

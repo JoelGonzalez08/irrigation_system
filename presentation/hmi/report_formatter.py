@@ -138,8 +138,14 @@ def generar_reporte_interactivo_html(
     resumen_formulas_extra: Optional[str] = None,
     fragmentos_rag: Optional[List[Dict[str, Any]]] = None,
     decision_obj: Optional[Any] = None,
+    incluir_detalle: bool = True,
 ) -> str:
-    """Construye el reporte HTML de 4 etapas (Motor Determinista -> Fórmulas -> RAG -> Dictamen)."""
+    """Construye el informe del asistente.
+
+    Primero muestra la respuesta en lenguaje claro (qué hacer, cuándo, cuánta agua y cómo).
+    Con ``incluir_detalle`` añade el detalle técnico en 3 etapas: diagnóstico del motor
+    determinista, fórmulas FAO-56 / Saxton-Rawls y fuentes recuperadas del corpus RAG.
+    """
     from core.services.agro_formulas import (
         LAT_CARTAGENA,
         calcular_tiempo_al_umbral_h,
@@ -220,130 +226,184 @@ def generar_reporte_interactivo_html(
             else f"Humedad edáfica en rango seguro (θ={humedad:.1f}% > Hc={umbral_pct:.1f}%). Monitoreo predictivo activo."
         )
 
+    motivo_veredicto = re.sub(r"^(\[[^\]]*\]\s*)+", "", motivo_veredicto).strip()
+
     if modo_ej == "REQUIERE_APROBACION_HUMANA":
-        veredicto_txt = "RETENIDO EN GOBERNANZA HITL (REQUIERE AUTORIZACIÓN)"
+        veredicto_txt = "NECESITA TU APROBACIÓN"
         veredicto_color = COLORS["yellow"]
     elif req_riego:
-        veredicto_txt = "ACTIVAR RIEGO"
+        veredicto_txt = "REGAR AHORA"
         veredicto_color = COLORS["green"]
     else:
-        veredicto_txt = "NO REGAR · CULTIVO EN BANDA SEGURA"
+        veredicto_txt = "NO HACE FALTA REGAR"
         veredicto_color = COLORS["blue"]
 
     if humedad <= umbral_pct:
-        cuando_txt = f"INMEDIATO — La humedad actual ({humedad:.1f}%) alcanzó el umbral crítico Hc ({umbral_pct:.1f}%)."
+        cuando_txt = f"Ahora: la humedad ({humedad:.1f} %) llegó al mínimo ({umbral_pct:.1f} %)."
     elif t_umbral_h is not None:
-        cuando_txt = (
-            f"En aproximadamente {t_umbral_h:.1f} horas ({t_umbral_h*60:.0f} min) "
-            f"a la tasa de secado actual ({tasa_media:.2f} %/h, ETc={etc:.2f} mm/día)."
+        cuando_txt = f"En unas {t_umbral_h:.1f} h, al ritmo de secado actual ({tasa_media:.2f} %/h)."
+    else:
+        cuando_txt = f"Por ahora no: hay margen de {humedad - umbral_pct:.1f} % sobre el mínimo."
+
+    if req_riego and vol_veredicto > 0:
+        cuanta_txt = f"{vol_veredicto:.0f} mL (≈ {dur_veredicto} s de bomba)."
+    elif vol_bruto_ml > 0:
+        cuanta_txt = f"Para llenar el suelo hasta capacidad de campo: {vol_bruto_ml:.0f} mL."
+    else:
+        cuanta_txt = "Ninguna: el suelo está a capacidad de campo."
+
+    if pulsos_s:
+        como_txt = (
+            f"{len(pulsos_s)} pulso(s) de {pulsos_s[0]:.0f} s, esperando {zona.delta_min_min:g} min "
+            f"entre pulsos para que el agua se infiltre."
         )
     else:
-        cuando_txt = f"Margen hídrico favorable (+{humedad - umbral_pct:.1f}% sobre Hc={umbral_pct:.1f}%)."
+        como_txt = "Sin pulsos programados."
 
     frags = fragmentos_rag or []
-    if frags:
-        tarjetas_rag = []
-        for idx, f in enumerate(frags[:4], start=1):
-            titulo_doc = html.escape(str(f.get("titulo", "Documento Agronómico")))
-            cat_doc = html.escape(str(f.get("categoria", "ESTATICA_AGRONOMIA")))
-            sim_val = float(f.get("similitud", 0.80))
-            fid_corto = html.escape(str(f.get("fragmento_id", ""))[:12])
-            extracto_limpio = limpiar_texto_tecnico(str(f.get("contenido", "")))
-            if len(extracto_limpio) > 260:
-                extracto_limpio = extracto_limpio[:257].rsplit(" ", 1)[0] + "..."
-            color_capa = COLORS["teal"] if "AGRONOMIA" in cat_doc else COLORS["mauve"]
-            tarjetas_rag.append(
-                f"<div style='margin-bottom:6px; padding:7px 10px; background-color:{COLORS['surface']}; "
-                f"border-left:3px solid {color_capa}; border-radius:4px;'>"
-                f"<div style='font-size:11px;'>"
-                f"<b style='color:{color_capa};'>[{idx}] {titulo_doc}</b> "
-                f"<span style='color:{COLORS['overlay']}; font-family:{MONO_FONT_FAMILY}; font-size:10px;'>"
-                f"· Capa: {cat_doc} · Similitud: {sim_val:.2f} · ID: {fid_corto}</span></div>"
-                f"<div style='color:{COLORS['subtext']}; font-size:11px; margin-top:3px;'>"
-                f"«{html.escape(extracto_limpio)}»</div>"
-                f"</div>"
-            )
-        bloque_rag_html = "".join(tarjetas_rag)
-    else:
-        bloque_rag_html = (
-            f"<div style='padding:8px; background-color:{COLORS['surface']}; border-radius:4px; color:{COLORS['subtext']};'>"
-            f"Pulse <b>Flujo en Vivo</b>, <b>Simular Flujo</b> o realice una consulta para recuperar los fragmentos vectoriales de <code>conocimiento.db</code>."
-            f"</div>"
+    titulos_fuentes = []
+    for f in frags[:3]:
+        t = str(f.get("titulo", "")).strip()
+        if t and t not in titulos_fuentes:
+            titulos_fuentes.append(t)
+
+    # --- Bloque de respuesta (siempre visible) ---
+    def _fila(etiqueta: str, texto: str) -> str:
+        return (
+            f"<tr><td width='120' style='color:{COLORS['subtext']}; padding:3px 8px 3px 0; vertical-align:top;'>"
+            f"{etiqueta}</td><td style='padding:3px 0;'>{html.escape(texto)}</td></tr>"
         )
 
     bloque_pregunta_html = ""
     if pregunta_usuario or explicacion_extra:
         exp_limpia = html.escape(limpiar_texto_tecnico(explicacion_extra or motivo_veredicto))
-        preg_limpia = html.escape(pregunta_usuario or "Evaluación integral del estado operativo")
+        preg_limpia = html.escape(pregunta_usuario or "Evaluación del estado actual")
         bloque_pregunta_html = (
-            f"<div style='margin-bottom:10px; padding:9px 12px; background-color:{COLORS['mantle']}; "
-            f"border-left:4px solid {COLORS['blue']}; border-radius:4px;'>"
-            f"<div style='color:{COLORS['blue']}; font-weight:700; font-size:11px; text-transform:uppercase;'>"
-            f"CONSULTA / ANÁLISIS DEL ASISTENTE: {preg_limpia}</div>"
-            f"<div style='color:{COLORS['text']}; font-size:12px; margin-top:4px;'>{exp_limpia}</div>"
+            f"<div style='margin-bottom:12px;'>"
+            f"<div style='color:{COLORS['subtext']}; font-size:11px;'>Tu pregunta</div>"
+            f"<div style='font-size:13px; font-weight:700; margin-bottom:6px;'>{preg_limpia}</div>"
+            f"<div style='color:{COLORS['subtext']}; font-size:11px;'>Respuesta del asistente</div>"
+            f"<div style='font-size:13px;'>{exp_limpia}</div>"
             f"</div>"
+        )
+
+    fuentes_linea = ""
+    if titulos_fuentes:
+        fuentes_linea = (
+            f"<p style='margin-top:8px; margin-bottom:0; color:{COLORS['overlay']}; font-size:11px;'>"
+            f"Basado en: {html.escape(' · '.join(titulos_fuentes))}</p>"
+        )
+
+    # El motor de texto de Qt no pinta bien bordes/padding en <div>: la tarjeta se maqueta
+    # como una tabla con una columna estrecha de color a la izquierda.
+    respuesta_html = (
+        f"<p style='color:{COLORS['subtext']}; font-size:11px; margin:0 0 6px 0;'>"
+        f"{html.escape(titulo_operacion)}</p>"
+        f"{bloque_pregunta_html}"
+        f"<table width='100%' cellspacing='0' cellpadding='0' bgcolor='{COLORS['mantle']}'><tr>"
+        f"<td width='4' bgcolor='{veredicto_color}'></td>"
+        f"<td style='padding:10px 14px;'>"
+        f"<p style='font-size:18px; font-weight:800; color:{veredicto_color}; margin:0;'>{veredicto_txt}</p>"
+        f"<p style='font-size:12px; margin:4px 0 8px 0;'>{html.escape(motivo_veredicto)}</p>"
+        f"<table cellspacing='0' cellpadding='0' style='font-size:12px;'>"
+        f"{_fila('Cuándo', cuando_txt)}{_fila('Cuánta agua', cuanta_txt)}{_fila('Cómo', como_txt)}"
+        f"</table>"
+        f"{fuentes_linea}"
+        f"</td></tr></table>"
+    )
+
+    if not incluir_detalle:
+        return (
+            f"<div style='font-family:{FONT_FAMILY}; color:{COLORS['text']}; line-height:1.5; font-size:12px;'>"
+            f"{respuesta_html}</div>"
+        )
+
+    # --- Detalle técnico (opcional) ---
+    if frags:
+        tarjetas_rag = []
+        for idx, f in enumerate(frags[:4], start=1):
+            titulo_doc = html.escape(str(f.get("titulo", "Documento agronómico")))
+            sim_val = float(f.get("similitud", 0.80))
+            extracto_limpio = limpiar_texto_tecnico(str(f.get("contenido", "")))
+            if len(extracto_limpio) > 220:
+                extracto_limpio = extracto_limpio[:217].rsplit(" ", 1)[0] + "…"
+            tarjetas_rag.append(
+                f"<div style='margin-bottom:6px;'>"
+                f"<b>[{idx}] {titulo_doc}</b> "
+                f"<span style='color:{COLORS['overlay']}; font-size:10px;'>similitud {sim_val:.2f}</span><br>"
+                f"<span style='color:{COLORS['subtext']};'>«{html.escape(extracto_limpio)}»</span>"
+                f"</div>"
+            )
+        bloque_rag_html = "".join(tarjetas_rag)
+    else:
+        bloque_rag_html = (
+            f"<div style='color:{COLORS['subtext']};'>Sin fuentes todavía: haz una pregunta para consultar "
+            f"la base de conocimiento.</div>"
         )
 
     extra_formulas_html = ""
     if resumen_formulas_extra:
         extra_f_limpio = html.escape(limpiar_texto_tecnico(resumen_formulas_extra)).replace("\n", "<br>")
         extra_formulas_html = (
-            f"<div style='margin-top:4px; color:{COLORS['subtext']}; font-size:11px; font-family:{MONO_FONT_FAMILY};'>"
+            f"<div style='margin-top:4px; color:{COLORS['subtext']}; font-family:{MONO_FONT_FAMILY};'>"
             f"{extra_f_limpio}</div>"
         )
 
-    hallazgos_str = ", ".join(hallazgos) if hallazgos else "NINGUNO (Operación Nominal)"
-    color_suelo = COLORS["red"] if res_vivo["estado_suelo"] == "MALO" else (COLORS["yellow"] if res_vivo["estado_suelo"] == "BUENO" else COLORS["green"])
+    hallazgos_str = ", ".join(hallazgos) if hallazgos else "ninguno"
+    estilo_tabla = (
+        f"border-collapse:collapse; background-color:{COLORS['mantle']}; "
+        f"border:1px solid {COLORS['surface1']}; font-size:11px;"
+    )
+    estilo_cab = f"background-color:{COLORS['surface1']}; color:{COLORS['subtext']}; text-align:left;"
 
-    return (
-        f"<div style='font-family:{FONT_FAMILY}; color:{COLORS['text']}; line-height:1.45; font-size:12px;'>"
-        f"<div style='padding:10px 12px; background-color:{COLORS['mantle']}; border:1px solid {veredicto_color}; "
-        f"border-left:5px solid {veredicto_color}; border-radius:5px; margin-bottom:10px;'>"
-        f"<div style='font-size:10px; color:{COLORS['subtext']}; font-weight:700; letter-spacing:0.6px;'>"
-        f"{html.escape(titulo_operacion)} · ESTRATEGIA {html.escape(estrategia_veredicto)}</div>"
-        f"<div style='font-size:14px; font-weight:800; color:{veredicto_color}; margin-top:2px;'>"
-        f"DICTAMEN: {veredicto_txt}</div>"
-        f"<div style='margin-top:6px; font-size:12px;'>"
-        f"• <b>¿Cada cuánto regar? (Frecuencia):</b> {html.escape(cuando_txt)}<br>"
-        f"• <b>¿Cuánta agua aplicar? (Dosis FAO-56):</b> Lámina <b>Dr = {dr_mm:.2f} mm</b> &rarr; "
-        f"Volumen bruto = <b>{vol_bruto_ml:.1f} mL</b> (Dosis operativa: <b>{vol_veredicto:.1f} mL</b> en <b>{dur_veredicto} s</b>).<br>"
-        f"• <b>Fraccionamiento Hidráulico (F32):</b> <b>{len(pulsos_s)} pulso(s) {pulsos_s} s</b> con cebado t<sub>0</sub>=1.5 s "
-        f"y pausa &Delta;<sub>min</sub>={zona.delta_min_min:.1f} min para respetar I<sub>b</sub>={zona.ib_mm_h:.1f} mm/h."
-        f"</div></div>"
-        f"{bloque_pregunta_html}"
-        f"<div style='margin-bottom:10px;'>"
-        f"<div style='color:{COLORS['blue']}; font-weight:800; font-size:11px; letter-spacing:0.5px; margin-bottom:4px;'>"
-        f"ETAPA 1 · MOTOR DETERMINISTA Y DIAGNÓSTICO DE CAMPO (NIVELES 1 Y 2)</div>"
-        f"<table width='100%' cellpadding='5' cellspacing='0' style='border-collapse:collapse; background-color:{COLORS['mantle']}; border:1px solid {COLORS['surface1']}; font-size:11px;'>"
-        f"<tr style='background-color:{COLORS['surface1']}; color:{COLORS['subtext']}; text-align:left;'>"
-        f"<th>Humedad Suelo (θ)</th><th>Estado Edáfico</th><th>Clima (T / HR / VPD)</th><th>Evapotranspiración</th><th>Decisión Nivel 2</th><th>Hallazgos / Compuerta N3</th></tr>"
+    def _titulo(texto: str) -> str:
+        return (
+            f"<div style='color:{COLORS['subtext']}; font-weight:700; font-size:11px; "
+            f"letter-spacing:0.4px; margin:12px 0 4px 0;'>{texto}</div>"
+        )
+
+    def _fila_formula(cod: str, formula: str, sustitucion: str, resultado: str) -> str:
+        return (
+            f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>{cod}</b></td><td>{formula}</td>"
+            f"<td>{sustitucion}</td><td><b>{resultado}</b></td></tr>"
+        )
+
+    detalle_html = (
+        f"<div style='margin-top:14px; padding-top:6px; border-top:1px solid {COLORS['surface1']};'>"
+        f"<div style='color:{COLORS['overlay']}; font-size:10px; letter-spacing:0.6px;'>DETALLE TÉCNICO</div>"
+        f"{_titulo('ETAPA 1 · Diagnóstico con las lecturas de campo')}"
+        f"<table width='100%' cellpadding='5' cellspacing='0' style='{estilo_tabla}'>"
+        f"<tr style='{estilo_cab}'><th>Humedad suelo</th><th>Estado</th><th>Clima (T · HR · VPD)</th>"
+        f"<th>Evapotranspiración</th><th>Decisión base</th><th>Hallazgos</th></tr>"
         f"<tr style='font-family:{MONO_FONT_FAMILY};'>"
-        f"<td><b>{humedad:.1f} %</b> (Hc {umbral_pct:.1f}%)</td>"
-        f"<td style='color:{color_suelo}; font-weight:700;'>{res_vivo['estado_suelo']}</td>"
-        f"<td>{temperatura:.1f}°C · {humedad_ambiente:.0f}% · {vpd:.2f} kPa</td>"
-        f"<td>ET0 {et0:.2f} · ETc {etc:.2f} mm/d</td>"
-        f"<td><b>{decision_n2}</b></td>"
-        f"<td>{html.escape(hallazgos_str)} (N3={'SÍ' if invoca_n3 else 'NO'})</td>"
-        f"</tr></table></div>"
-        f"<div style='margin-bottom:10px;'>"
-        f"<div style='color:{COLORS['green']}; font-weight:800; font-size:11px; letter-spacing:0.5px; margin-bottom:4px;'>"
-        f"ETAPA 2 · AUDITORÍA MATEMÁTICA DE FÓRMULAS (FAO-56 & SAXTON-RAWLS 2006)</div>"
-        f"<table width='100%' cellpadding='5' cellspacing='0' style='border-collapse:collapse; background-color:{COLORS['mantle']}; border:1px solid {COLORS['surface1']}; font-size:11px;'>"
-        f"<tr style='background-color:{COLORS['surface1']}; color:{COLORS['subtext']}; text-align:left;'>"
-        f"<th>Ecuación</th><th>Fórmula Física</th><th>Sustitución en Vivo</th><th>Resultado Certificado</th></tr>"
-        f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>F03 · TAW</b></td><td>1000 · (θ_FC − θ_WP) · Zr</td><td>1000 · ({zona.theta_fc:.2f} − {zona.theta_wp:.2f}) · {zona.zr_m:.2f} m</td><td><b>TAW = {taw_mm:.1f} mm</b></td></tr>"
-        f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>F04 · RAW</b></td><td>p · TAW (FAO-56 Ec. 83)</td><td>{zona.p:.2f} · {taw_mm:.1f} mm</td><td><b>RAW = {raw_mm:.1f} mm</b></td></tr>"
-        f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>F05 · θ_umbral</b></td><td>(θ_FC − p·(θ_FC − θ_WP))·100</td><td>({zona.theta_fc:.2f} − {zona.p:.2f}·0.10)·100</td><td><b>θ_umbral = {umbral_pct:.1f} %</b></td></tr>"
-        f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>F07 · Déficit Dr</b></td><td>1000 · (θ_FC − θ) · Zr</td><td>1000 · ({zona.theta_fc:.2f} − {humedad/100.0:.3f}) · {zona.zr_m:.2f} m</td><td><b>Dr = {dr_mm:.2f} mm</b></td></tr>"
-        f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>F28 · Volumen</b></td><td>(Dr · Área · 1000) / η</td><td>({dr_mm:.2f} mm · {zona.area_m2:.2f} m² · 1000) / {zona.eta:.2f}</td><td><b>Neto {vol_neto_ml:.1f} mL · Bruto {vol_bruto_ml:.1f} mL</b></td></tr>"
-        f"<tr style='font-family:{MONO_FONT_FAMILY};'><td><b>F32 · Pulsos Ib</b></td><td>Infiltración Ib ≤ {zona.ib_mm_h:.0f} mm/h</td><td>Q={zona.q_ml_s:.0f} mL/s · Cebado t0=1.5 s</td><td><b>{len(pulsos_s)} pulso(s): {pulsos_s} s</b></td></tr>"
-        f"</table>{extra_formulas_html}</div>"
-        f"<div>"
-        f"<div style='color:{COLORS['mauve']}; font-weight:800; font-size:11px; letter-spacing:0.5px; margin-bottom:4px;'>"
-        f"ETAPA 3 · EVIDENCIA CIENTÍFICA RECUPERADA DEL CORPUS RAG (BASE VECTORIAL conocimiento.db)</div>"
+        f"<td>{humedad:.1f} % (mín. {umbral_pct:.1f} %)</td><td>{res_vivo['estado_suelo']}</td>"
+        f"<td>{temperatura:.1f} °C · {humedad_ambiente:.0f} % · {vpd:.2f} kPa</td>"
+        f"<td>ET0 {et0:.2f} · ETc {etc:.2f} mm/d</td><td>{decision_n2}</td>"
+        f"<td>{html.escape(hallazgos_str)}{' · consulta IA' if invoca_n3 else ''}</td></tr></table>"
+        f"{_titulo('ETAPA 2 · Cálculos FAO-56 y Saxton-Rawls (2006)')}"
+        f"<table width='100%' cellpadding='5' cellspacing='0' style='{estilo_tabla}'>"
+        f"<tr style='{estilo_cab}'><th>Ecuación</th><th>Fórmula</th><th>Con los datos actuales</th><th>Resultado</th></tr>"
+        + _fila_formula("F03 · TAW", "1000 · (θ_FC − θ_WP) · Zr",
+                        f"1000 · ({zona.theta_fc:.2f} − {zona.theta_wp:.2f}) · {zona.zr_m:.2f} m", f"TAW = {taw_mm:.1f} mm")
+        + _fila_formula("F04 · RAW", "p · TAW", f"{zona.p:.2f} · {taw_mm:.1f} mm", f"RAW = {raw_mm:.1f} mm")
+        + _fila_formula("F05 · θ_umbral", "(θ_FC − p·(θ_FC − θ_WP))·100",
+                        f"({zona.theta_fc:.2f} − {zona.p:.2f}·0.10)·100", f"θ_umbral = {umbral_pct:.1f} %")
+        + _fila_formula("F07 · Dr", "1000 · (θ_FC − θ) · Zr",
+                        f"1000 · ({zona.theta_fc:.2f} − {humedad/100.0:.3f}) · {zona.zr_m:.2f} m", f"Dr = {dr_mm:.2f} mm")
+        + _fila_formula("F28 · Volumen", "(Dr · Área · 1000) / η",
+                        f"({dr_mm:.2f} · {zona.area_m2:.2f} m² · 1000) / {zona.eta:.2f}",
+                        f"Neto {vol_neto_ml:.0f} mL · Bruto {vol_bruto_ml:.0f} mL")
+        + _fila_formula("F32 · Pulsos", f"Infiltración Ib ≤ {zona.ib_mm_h:.0f} mm/h",
+                        f"Q = {zona.q_ml_s:.0f} mL/s · cebado 1.5 s", f"{len(pulsos_s)} pulso(s): {pulsos_s} s")
+        + f"</table>{extra_formulas_html}"
+        f"{_titulo('ETAPA 3 · Fuentes consultadas (base de conocimiento)')}"
         f"{bloque_rag_html}"
         f"</div>"
-        f"</div>"
+    )
+
+    return (
+        f"<div style='font-family:{FONT_FAMILY}; color:{COLORS['text']}; line-height:1.5; font-size:12px;'>"
+        f"{respuesta_html}{detalle_html}</div>"
     )
 
 
