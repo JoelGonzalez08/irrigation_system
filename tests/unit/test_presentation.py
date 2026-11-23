@@ -476,7 +476,9 @@ def test_hmi_interacciones_consultor_rag_y_auditoria_formulas(hmi_window):
 
     # 3. Probar evaluación RAG directa
     ventana._on_evaluar_rag_ahora_clicked()
-    assert "ACTIVAR RIEGO" in ventana.txt_respuesta_rag.toHtml()
+    assert "REGAR AHORA" in ventana.txt_respuesta_rag.toHtml()
+    # Sin la casilla de detalle técnico, la respuesta no incluye las tablas de fórmulas
+    assert "ETAPA 2" not in ventana.txt_respuesta_rag.toHtml()
     assert "NIVEL 3 · PREDICTIVA_RAG" in ventana.lbl_agente_estado_badge.text()
 
     # 4. Probar aprobación de ticket HITL
@@ -487,7 +489,8 @@ def test_hmi_interacciones_consultor_rag_y_auditoria_formulas(hmi_window):
     assert ventana._ticket_hitl_activo_id is None
     assert "HITL APROBADO" in ventana.lbl_agente_estado_badge.text()
 
-    # 5. Probar simulador interactivo de escenarios (flujo completo en 4 etapas sin LaTeX crudo)
+    # 5. Probar simulador interactivo de escenarios con el detalle técnico activado (sin LaTeX crudo)
+    ventana.tab_cognitiva.chk_detalle_tecnico.setChecked(True)
     ventana.spin_sim_humedad.setValue(14.2)
     ventana.spin_sim_temp.setValue(32.0)
     ventana.spin_sim_hr.setValue(54.0)
