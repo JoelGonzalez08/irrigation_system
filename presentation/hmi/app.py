@@ -609,9 +609,9 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         if luz is not None:
             # Valores <= 1.5 sin unidad explícita vienen del formato antiguo normalizado [0, 1]
             lux = luz * 25000.0 if luz <= 1.5 and "unidad_luminosidad" not in data and "rpm_estimadas" not in data else luz
-            es_dia = lux >= 100.0
-            self.card_luz.actualizar_valor(f"{lux:,.0f} lx".replace(",", "."), COLORS["yellow"] if es_dia else COLORS["overlay"])
-            self.card_luz.actualizar_estado("ok" if es_dia else "neutral", "DÍA" if es_dia else "NOCHE")
+            hay_luz = lux >= 100.0
+            self.card_luz.actualizar_valor(f"{lux:,.0f} lx".replace(",", "."), COLORS["yellow"] if hay_luz else COLORS["overlay"])
+            self.card_luz.actualizar_estado("ok" if hay_luz else "neutral", "BUENA LUZ" if hay_luz else "POCA LUZ")
             self.card_luz.actualizar_detalle("Iluminancia · sensor VEML7700")
 
         if bomba:

@@ -289,6 +289,7 @@ class ControladorRiego:
 
     def recibir_telemetria(self, telemetria: dict) -> Optional[DecisionRiego]:
         """Procesa un paquete de telemetría entrante desde la capa M2M."""
+        self._sincronizar_fin_riego()
         if self.estado == EstadoSistema.PARADA_EMERGENCIA:
             logger.warning("Telemetría recibida pero rechazada: PARADA DE EMERGENCIA activa.")
             return None
@@ -752,8 +753,17 @@ class ControladorRiego:
         """Alias camelCase del Diagrama de Clases UML para establecer_estrategia."""
         self.establecer_estrategia(estrategia)
 
+    def _sincronizar_fin_riego(self):
+        """Cierra un riego manual/HITL cuando el pulso del actuador ya terminó por tiempo."""
+        self.actuador.expirar_si_corresponde()
+        if self.estado_riego and not self.actuador.estado_actual:
+            self.estado_riego = False
+            if self.modo_manual:
+                self.subestado_manual = SubestadoManual.ESPERANDO_COMANDO
+
     def obtener_estado_completo(self) -> dict:
         """Retorna un resumen estructurado del estado actual del sistema para la HMI/API."""
+        self._sincronizar_fin_riego()
         return {
             "estado_general": self.estado.name,
             "modo_manual": self.modo_manual,
