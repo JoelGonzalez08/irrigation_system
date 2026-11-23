@@ -58,11 +58,13 @@ class StrategiesTabWidget(QtWidgets.QScrollArea):
         layout.addLayout(cab)
 
         desc = QtWidgets.QLabel(descripcion_html)
+        desc.setTextFormat(QtCore.Qt.RichText)
         desc.setWordWrap(True)
         desc.setStyleSheet(f"color: {COLORS['subtext']}; font-size: 11px;")
         layout.addWidget(desc)
 
         lbl_eval = QtWidgets.QLabel(eval_inicial)
+        lbl_eval.setTextFormat(QtCore.Qt.RichText)  # los textos usan entidades HTML (&theta;, &rarr;)
         lbl_eval.setWordWrap(True)
         lbl_eval.setStyleSheet(
             f"color: {COLORS['text']}; font-weight: 700; font-family: {MONO_FONT_FAMILY}; font-size: 11px;"
@@ -183,7 +185,7 @@ class StrategiesTabWidget(QtWidgets.QScrollArea):
             cond_est1 = f"[DISPARADA] &theta; = {hum:.1f}% &le; Hc ({hc:.1f}%) &rarr; RIEGO REQUERIDO ({self.zona.t_min} s)"
             color_est1 = COLORS["red"]
         else:
-            cond_est1 = f"[EN ESPERA] &theta; = {hum:.1f}% > Hc ({hc:.1f}%) &rarr; Margen de seguridad +{hum - hc:.1f}%"
+            cond_est1 = f"[EN ESPERA] &theta; = {hum:.1f}% &gt; Hc ({hc:.1f}%) &rarr; Margen de seguridad +{hum - hc:.1f}%"
             color_est1 = COLORS["green"]
         self.lbl_est1_eval.setText(cond_est1)
         self.lbl_est1_eval.setStyleSheet(f"color: {color_est1}; font-weight: 700; font-family: {MONO_FONT_FAMILY}; font-size: 11px;")

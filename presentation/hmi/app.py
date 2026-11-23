@@ -7,6 +7,7 @@ paneles laterales/bitácora y formateo de reportes en módulos independientes.
 from __future__ import annotations
 
 import math
+import re
 import os
 import sys
 import time
@@ -31,6 +32,9 @@ from infrastructure.persistence import RepositorioOperativo
 try:
     from .components import (
         Banner,
+        BarraHumedad,
+        PanelAccion,
+        nombre_estrategia,
         BitacoraPanelWidget,
         ControlPanelWidget,
         KpiTile,
@@ -51,6 +55,9 @@ try:
 except ImportError:
     from presentation.hmi.components import (
         Banner,
+        BarraHumedad,
+        PanelAccion,
+        nombre_estrategia,
         BitacoraPanelWidget,
         ControlPanelWidget,
         KpiTile,
@@ -125,6 +132,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._estado_cache: dict = {}
         self._eventos_sesion: List[dict] = []
         self._ultimo_riego_sesion_dt: Optional[datetime] = None
+        self._bomba_nodo: bool = False
 
         self.setWindowTitle(f"Sistema IoT de Riego Predictivo - {self.zona.nombre_zona}")
         self.setMinimumSize(1180, 720)
@@ -192,7 +200,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.banner.cerrado.connect(self._on_banner_cerrado)
         raiz.addWidget(self.banner)
 
-        raiz.addLayout(self._construir_kpis())
+        raiz.addLayout(self._construir_resumen())
 
         cuerpo = QtWidgets.QHBoxLayout()
         cuerpo.setSpacing(10)
@@ -252,10 +260,10 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
         bloque_titulo = QtWidgets.QVBoxLayout()
         bloque_titulo.setSpacing(2)
-        self.lbl_titulo = QtWidgets.QLabel(f"SISTEMA CIBERFÍSICO DE RIEGO · {self.zona.especie.upper()}")
+        self.lbl_titulo = QtWidgets.QLabel(f"RIEGO DEL CULTIVO · {self.zona.especie.upper()}")
         self.lbl_titulo.setObjectName("tituloApp")
         self.lbl_subtitulo = QtWidgets.QLabel(
-            f"Estación: {self.zona.nombre_zona}  ·  Zona ID: {self.zona.zona_id}  ·  Fase Fenológica: {self.zona.etapa_fenologica.upper()}"
+            f"{self.zona.nombre_zona}  ·  Etapa del cultivo: {self.zona.etapa_fenologica.lower()}"
         )
         self.lbl_subtitulo.setObjectName("subtituloApp")
         bloque_titulo.addWidget(self.lbl_titulo)
@@ -264,24 +272,43 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         barra.addLayout(bloque_titulo)
         barra.addStretch(1)
 
-        self.lbl_modo_badge = StatusBadge("MODO AUTOMÁTICO", "ok")
-        self.lbl_estrategia_badge = StatusBadge("UMBRAL_FIJO", "info")
-        self.lbl_estado_fsm = StatusBadge("FSM · INICIALIZANDO", "neutral")
         self.lbl_conexion = StatusBadge("SIN DATOS", "offline")
+        self.lbl_modo_badge = StatusBadge("MODO AUTOMÁTICO", "ok")
+        self.lbl_estrategia_badge = StatusBadge("—", "info")
+        # Estado interno de la máquina de estados: solo se muestra cuando hay un fallo
+        self.lbl_estado_fsm = StatusBadge("", "neutral")
+        self.lbl_estado_fsm.setVisible(False)
 
-        for badge in (self.lbl_modo_badge, self.lbl_estrategia_badge, self.lbl_estado_fsm, self.lbl_conexion):
+        for badge in (self.lbl_conexion, self.lbl_modo_badge, self.lbl_estrategia_badge, self.lbl_estado_fsm):
             barra.addWidget(badge)
         return barra
 
-    def _construir_kpis(self) -> QtWidgets.QHBoxLayout:
+    def _construir_resumen(self) -> QtWidgets.QHBoxLayout:
+        """Franja principal: humedad del suelo, qué hará el sistema y riegos del día."""
         franja = QtWidgets.QHBoxLayout()
         franja.setSpacing(8)
+
+        self.card_humedad = MetricCard("HUMEDAD DEL SUELO", "-- %", COLORS["blue"], tamano_valor=34)
+        self.barra_humedad = BarraHumedad(self.zona.hc, self.zona.h_min, self.zona.h_max)
+        self.card_humedad.layout().insertWidget(2, self.barra_humedad)
+        self.card_humedad.setMinimumWidth(300)
+        franja.addWidget(self.card_humedad, 3)
+
+        self.panel_accion = PanelAccion()
+        franja.addWidget(self.panel_accion, 4)
+
+        columna_kpi = QtWidgets.QVBoxLayout()
+        columna_kpi.setSpacing(6)
         self.kpi_riegos = KpiTile("Riegos hoy", "—", "sin registros")
-        self.kpi_volumen = KpiTile("Volumen hoy", "—", "consumo acumulado")
+        self.kpi_volumen = KpiTile("Agua hoy", "—", "consumo acumulado")
         self.kpi_ultimo = KpiTile("Último riego", "—", "sin registros")
-        self.kpi_estabilidad = KpiTile("Estabilidad de sesión", "—", "muestras en banda")
-        for tile in (self.kpi_riegos, self.kpi_volumen, self.kpi_ultimo, self.kpi_estabilidad):
-            franja.addWidget(tile, 1)
+        fila_kpi = QtWidgets.QHBoxLayout()
+        fila_kpi.setSpacing(6)
+        fila_kpi.addWidget(self.kpi_riegos, 1)
+        fila_kpi.addWidget(self.kpi_volumen, 1)
+        columna_kpi.addLayout(fila_kpi)
+        columna_kpi.addWidget(self.kpi_ultimo)
+        franja.addLayout(columna_kpi, 3)
         return franja
 
     def _construir_columna_metricas(self) -> QtWidgets.QScrollArea:
@@ -300,12 +327,12 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self.card_humedad = MetricCard("HUMEDAD DEL SUELO", "-- %", COLORS["blue"])
+        self.card_bomba = MetricCard("BOMBA", "APAGADA", COLORS["overlay"])
         self.card_temperatura = MetricCard("TEMPERATURA", "-- °C", COLORS["peach"])
-        self.card_hum_amb = MetricCard("HUMEDAD AMBIENTE", "-- %", COLORS["teal"])
-        self.card_bomba = MetricCard("ESTADO DE BOMBA", "APAGADA", COLORS["overlay"])
+        self.card_hum_amb = MetricCard("HUMEDAD DEL AIRE", "-- %", COLORS["teal"])
+        self.card_luz = MetricCard("LUZ", "-- lx", COLORS["yellow"])
 
-        for tarjeta in (self.card_humedad, self.card_temperatura, self.card_hum_amb, self.card_bomba):
+        for tarjeta in (self.card_bomba, self.card_temperatura, self.card_hum_amb, self.card_luz):
             layout.addWidget(tarjeta)
         layout.addStretch(1)
         scroll.setWidget(contenedor)
@@ -329,9 +356,9 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         )
         self.tab_estrategias = StrategiesTabWidget(self.zona)
 
-        self.tabs_centrales.addTab(self.tab_telemetria, "1. Telemetría en Vivo")
-        self.tabs_centrales.addTab(self.tab_cognitiva, "2. Auditoría Cognitiva RAG")
-        self.tabs_centrales.addTab(self.tab_estrategias, "3. Estrategias y Fórmulas")
+        self.tabs_centrales.addTab(self.tab_telemetria, "Gráfica en vivo")
+        self.tabs_centrales.addTab(self.tab_cognitiva, "Asistente y auditoría")
+        self.tabs_centrales.addTab(self.tab_estrategias, "Estrategias y fórmulas")
         return self.tabs_centrales
 
     def _crear_menus(self):
@@ -391,11 +418,9 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         barra = self.statusBar()
         barra.setSizeGripEnabled(True)
         self.lbl_status_conexion = QtWidgets.QLabel("Telemetría: sin datos")
-        self.lbl_status_modo = QtWidgets.QLabel("Modo: —")
         self.lbl_status_actualizacion = QtWidgets.QLabel("Última lectura: —")
         self.lbl_status_reloj = QtWidgets.QLabel("")
         barra.addWidget(self.lbl_status_conexion, 1)
-        barra.addPermanentWidget(self.lbl_status_modo)
         barra.addPermanentWidget(self.lbl_status_actualizacion)
         barra.addPermanentWidget(self.lbl_status_reloj)
 
@@ -471,7 +496,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         autoscroll = self._settings.value("autoscroll", True, type=bool)
         self.chk_autoscroll.setChecked(bool(autoscroll))
 
-        bitacora_visible = self._settings.value("bitacora_visible", True, type=bool)
+        bitacora_visible = self._settings.value("bitacora_visible_v2", False, type=bool)
         self._set_bitacora_visible(bool(bitacora_visible))
 
         self.tab_telemetria._serie_actual = self.combo_series.currentData()
@@ -484,7 +509,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._settings.setValue("ventana", self._ventana_segundos)
         self._settings.setValue("filtro_log", self.combo_filtro_log.currentText())
         self._settings.setValue("autoscroll", self.chk_autoscroll.isChecked())
-        self._settings.setValue("bitacora_visible", self.panel_bitacora._bitacora_visible)
+        self._settings.setValue("bitacora_visible_v2", self.panel_bitacora._bitacora_visible)
         self._settings.sync()
 
     # --- Utilidades de formato y cálculo ---
@@ -544,9 +569,13 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         humedad = self._numero(data.get("humedad_suelo"))
         temperatura = self._numero(data.get("temperatura"))
         humedad_ambiente = self._numero(data.get("humedad_ambiente"))
+        luz = self._numero(data.get("luminosidad"))
+        rpm = self._numero(data.get("rpm_estimadas"))
+        pwm = self._numero(data.get("pwm_pct"))
         bomba = data.get("bomba_activa")
         if bomba is None:
             bomba = self.controlador.actuador.estado_actual
+        self._bomba_nodo = bool(bomba)
 
         self._ultima_telemetria_mono = time.monotonic()
         self._ultima_telemetria_dt = datetime.now()
@@ -566,8 +595,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
                 f"{temperatura:.1f} °C", COLORS["peach"] if estado_t == "ok" else COLORS["yellow"]
             )
             self.card_temperatura.actualizar_estado(estado_t)
-            self.card_temperatura.actualizar_detalle("Sensor AHT21+ENS160 (Compensado)")
-            self.card_temperatura.actualizar_stats("Variable ambiental de apoyo")
+            self.card_temperatura.actualizar_detalle("Sensor AHT21")
 
         if humedad_ambiente is not None:
             self._humedad_ambiente_actual = humedad_ambiente
@@ -576,13 +604,22 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
                 f"{humedad_ambiente:.1f} %", COLORS["teal"] if estado_h == "ok" else COLORS["yellow"]
             )
             self.card_hum_amb.actualizar_estado(estado_h)
-            self.card_hum_amb.actualizar_detalle("Humedad relativa del ambiente")
-            self.card_hum_amb.actualizar_stats("Apoyo para el modelo predictivo")
+            self.card_hum_amb.actualizar_detalle("Humedad relativa · sensor AHT21")
+
+        if luz is not None:
+            # Valores <= 1.5 sin unidad explícita vienen del formato antiguo normalizado [0, 1]
+            lux = luz * 25000.0 if luz <= 1.5 and "unidad_luminosidad" not in data and "rpm_estimadas" not in data else luz
+            es_dia = lux >= 100.0
+            self.card_luz.actualizar_valor(f"{lux:,.0f} lx".replace(",", "."), COLORS["yellow"] if es_dia else COLORS["overlay"])
+            self.card_luz.actualizar_estado("ok" if es_dia else "neutral", "DÍA" if es_dia else "NOCHE")
+            self.card_luz.actualizar_detalle("Iluminancia · sensor VEML7700")
 
         if bomba:
             self.card_bomba.actualizar_valor("ENCENDIDA", COLORS["green"])
             self.card_bomba.actualizar_estado("ok", "ACTIVA")
-            self.card_bomba.actualizar_detalle("Bomba de riego en operación")
+            self.card_bomba.actualizar_detalle(
+                f"PWM {pwm:.0f} % · ~{rpm:.0f} rpm estimadas" if rpm else "Bomba de riego en operación"
+            )
         else:
             self.card_bomba.actualizar_valor("APAGADA", COLORS["overlay"])
             self.card_bomba.actualizar_estado("neutral", "INACTIVA")
@@ -591,6 +628,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._actualizar_conexion()
         self._actualizar_banner()
         self._sincronizar_controles(actualizar_estrategia=False)
+        self._actualizar_panel_accion()
 
         valores = []
         if humedad is not None:
@@ -605,15 +643,20 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
 
     def _actualizar_tarjeta_humedad(self, humedad: float):
         if humedad <= self.zona.hc:
-            estado, color = "critical", COLORS["red"]
-        elif self.zona.h_min <= humedad <= self.zona.h_max:
-            estado, color = "ok", COLORS["green"]
+            estado, color, texto = "critical", COLORS["red"], "SECO"
+        elif humedad < self.zona.h_min:
+            estado, color, texto = "warn", COLORS["yellow"], "BAJA"
+        elif humedad <= self.zona.h_max:
+            estado, color, texto = "ok", COLORS["green"], "ÓPTIMA"
         else:
-            estado, color = "warn", COLORS["yellow"]
+            estado, color, texto = "warn", COLORS["blue"], "ALTA"
 
         self.card_humedad.actualizar_valor(f"{humedad:.1f} %", color)
-        self.card_humedad.actualizar_estado(estado)
-        self.card_humedad.actualizar_detalle(f"Banda {self.zona.h_min:.0f}–{self.zona.h_max:.0f} % · Hc {self.zona.hc:.0f} %")
+        self.card_humedad.actualizar_estado(estado, texto)
+        self.barra_humedad.set_valor(humedad)
+        self.card_humedad.actualizar_detalle(
+            f"Rango ideal {self.zona.h_min:g}–{self.zona.h_max:g} % · se riega al bajar de {self.zona.hc:g} %"
+        )
 
         tendencia, delta = "→", 0.0
         if self._humedad_anterior is not None:
@@ -622,16 +665,16 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.card_humedad.actualizar_stats(
             f"Mín {self._min_sesion:.1f} % · Máx {self._max_sesion:.1f} % · {tendencia} {delta:+.1f}"
         )
-        valores = [valor for _, valor in self._series["humedad_suelo"]]
-        if valores:
-            en_banda = sum(1 for v in valores if self.zona.h_min <= v <= self.zona.h_max)
-            self.kpi_estabilidad.set_valor(f"{en_banda / len(valores) * 100.0:.1f} %", "muestras en banda óptima")
+
+    def _mostrar_estado_fsm(self, estado_nombre: str, subestado: str = "—"):
+        """Muestra la insignia de estado interno solo cuando indica un fallo o modo degradado."""
+        nivel = self._nivel_estado(estado_nombre)
+        self.lbl_estado_fsm.set_nivel(ETIQUETAS_FSM.get(estado_nombre, estado_nombre), nivel)
+        self.lbl_estado_fsm.setToolTip(f"Estado interno: {estado_nombre} · Subestado: {subestado}")
+        self.lbl_estado_fsm.setVisible(nivel in ("warn", "critical") and estado_nombre != "PARADA_EMERGENCIA")
 
     def actualizar_estado_fsm(self, estado_nombre: str, detalle: str):
-        self.lbl_estado_fsm.set_nivel(
-            f"FSM · {ETIQUETAS_FSM.get(estado_nombre, estado_nombre)}",
-            self._nivel_estado(estado_nombre),
-        )
+        self._mostrar_estado_fsm(estado_nombre)
         nivel_log = (
             "critical"
             if estado_nombre in ("PARADA_EMERGENCIA", "FALLO_ACTUADOR")
@@ -700,29 +743,26 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self.lbl_modo_badge.setToolTip(f"Subestado: {subestado}")
 
         estado_nombre = str(estado.get("estado_general", ""))
-        self.lbl_estado_fsm.set_nivel(
-            f"FSM · {ETIQUETAS_FSM.get(estado_nombre, estado_nombre)}",
-            self._nivel_estado(estado_nombre),
-        )
-        self.lbl_estado_fsm.setToolTip(f"Subestado: {subestado}")
+        self._mostrar_estado_fsm(estado_nombre, subestado)
 
         manual_activo = manual and not emergencia
         self.spin_duracion_manual.setEnabled(manual_activo)
         self.btn_regar_manual.setEnabled(manual_activo and not riego_activo)
         self.btn_detener_riego.setEnabled(manual_activo and (riego_activo or bomba_activa))
+        self.panel_control.lbl_ayuda_manual.setVisible(not manual and not emergencia)
         self.btn_emergencia.setEnabled(not emergencia)
         self.btn_reset_emergencia.setEnabled(emergencia)
 
         estrategia = str(estado.get("estrategia_activa", ""))
-        self.lbl_estrategia_badge.set_nivel(estrategia or "SIN ESTRATEGIA", "info")
-        self.lbl_status_modo.setText(f"Modo: {'Manual' if manual else 'Automático'} · Estrategia: {estrategia}")
+        self.lbl_estrategia_badge.set_nivel(f"ESTRATEGIA: {nombre_estrategia(estrategia).upper()}", "info")
+        self.lbl_estrategia_badge.setToolTip(f"Identificador interno: {estrategia}")
 
         if (
             actualizar_estrategia
             and not self.combo_estrategia.hasFocus()
             and not self.combo_estrategia.view().isVisible()
         ):
-            indice = self.combo_estrategia.findText(estrategia)
+            indice = self.combo_estrategia.findData(estrategia)
             if indice >= 0 and indice != self.combo_estrategia.currentIndex():
                 self.combo_estrategia.blockSignals(True)
                 self.combo_estrategia.setCurrentIndex(indice)
@@ -788,6 +828,76 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         else:
             self.banner.lbl_texto.setText(texto)
 
+    def _minutos_desde_ultimo_riego(self) -> float:
+        if self._ultimo_riego_sesion_dt is not None:
+            return max(0.0, (datetime.now() - self._ultimo_riego_sesion_dt).total_seconds() / 60.0)
+        if self.repositorio is not None:
+            try:
+                return float(self.repositorio.minutos_desde_ultimo_riego(self.zona.zona_id))
+            except Exception:
+                pass
+        return 999999.0
+
+    @staticmethod
+    def _motivo_legible(motivo: str, limite: int = 220) -> str:
+        """Quita prefijos técnicos como "[Nivel 2 Determinista: REGAR]" del motivo de una decisión."""
+        texto = re.sub(r"^(\[[^\]]*\]\s*)+", "", str(motivo or "")).strip()
+        texto = re.sub(r"^[A-Z_]{6,}:\s*", "", texto)
+        return texto if len(texto) <= limite else texto[: limite - 1] + "…"
+
+    def _actualizar_panel_accion(self):
+        """Explica en lenguaje claro qué está haciendo el sistema y por qué."""
+        est = self._estado_cache or {}
+        rango = f"{self.zona.h_min:g}–{self.zona.h_max:g} %"
+        if est.get("estado_general") == "PARADA_EMERGENCIA":
+            self.panel_accion.set_texto(
+                "Detenido por parada de emergencia.",
+                "Revisa la instalación y pulsa «Restablecer Parada» cuando sea seguro.", "critical")
+            return
+        if self._ultima_telemetria_mono is None:
+            self.panel_accion.set_texto(
+                "Esperando datos del sensor…", "Comprueba que la placa esté conectada por USB.", "neutral")
+            return
+        if self._nivel_conexion == "critical":
+            self.panel_accion.set_texto(
+                "Sin datos recientes del sensor.",
+                "No se toman decisiones de riego sin lecturas. Revisa el cable USB o la placa.", "critical")
+            return
+        if est.get("bomba_activa") or est.get("estado_riego") or self._bomba_nodo:
+            self.panel_accion.set_texto("Regando ahora.", "La bomba se apagará sola al terminar el pulso.", "info")
+            return
+        if est.get("modo_manual"):
+            self.panel_accion.set_texto(
+                "Modo manual: el sistema no riega por su cuenta.",
+                "Usa «Regar ahora» o vuelve a modo automático.", "warn")
+            return
+
+        dec = est.get("ultima_decision") or {}
+        motivo_crudo = str(dec.get("motivo", ""))
+        motivo = self._motivo_legible(motivo_crudo)
+        hum = self._humedad_actual
+        if "INFILTRACI" in motivo_crudo.upper():
+            restante = max(0.0, self.zona.delta_min_min - self._minutos_desde_ultimo_riego())
+            if restante >= 0.5:
+                self.panel_accion.set_texto(
+                    f"Esperando que el agua se infiltre: próximo riego posible en {restante:.0f} min.",
+                    f"Entre pulsos se esperan {self.zona.delta_min_min:g} min para no encharcar el suelo.", "info")
+            else:
+                self.panel_accion.set_texto("Listo para el siguiente pulso de riego.", motivo, "info")
+        elif dec.get("requiere_riego"):
+            dur = dec.get("duracion_segundos")
+            self.panel_accion.set_texto(f"Riego ordenado{f' ({dur} s)' if dur else ''}.", motivo, "info")
+        elif motivo_crudo.startswith("Rechazado por guardrail"):
+            self.panel_accion.set_texto("Riego bloqueado por seguridad.", motivo, "warn")
+        elif hum is not None and hum <= self.zona.hc:
+            self.panel_accion.set_texto(
+                "La humedad está por debajo del mínimo.", motivo or "Se regará en la próxima evaluación.", "warn")
+        elif hum is not None and hum > self.zona.h_max:
+            self.panel_accion.set_texto("Suelo con exceso de agua: no se riega.", f"Rango ideal {rango}.", "ok")
+        else:
+            self.panel_accion.set_texto("No hace falta regar.", f"La humedad está en el rango ideal ({rango}).", "ok")
+        self.panel_accion.setToolTip(motivo_crudo)
+
     def _on_banner_cerrado(self):
         self._banner_ack = self._banner_clave
 
@@ -796,6 +906,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._actualizar_conexion()
         self._sincronizar_controles(actualizar_estrategia=False)
         self._actualizar_banner()
+        self._actualizar_panel_accion()
         self._actualizar_panel_estrategias()
 
     def _actualizar_kpis(self):
@@ -849,7 +960,7 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
     def _on_estrategia_changed(self, index: int):
         if index < 0:
             return
-        nombre = self.combo_estrategia.currentText()
+        nombre = self.combo_estrategia.currentData() or self.combo_estrategia.currentText()
         if nombre == "UMBRAL_FIJO":
             estrategia = EstrategiaUmbralFija(umbral_minimo=self.zona.hc, duracion_segundos=self.zona.t_min)
         elif nombre == "PROGRAMADA_HORARIO":
@@ -858,8 +969,8 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             estrategia = EstrategiaPredictiva(agente_predictivo=self._obtener_o_crear_agente_rag())
 
         self.controlador.establecer_estrategia(estrategia)
-        self._log_mensaje(f"Estrategia activa cambiada a {nombre}.", "SISTEMA", "info")
-        self._mostrar_toast(f"Estrategia activa: {nombre}", "info")
+        self._log_mensaje(f"Estrategia activa cambiada a {nombre_estrategia(nombre)}.", "SISTEMA", "info")
+        self._mostrar_toast(f"Estrategia: {nombre_estrategia(nombre)}", "info")
         self._sincronizar_controles(actualizar_estrategia=False)
 
     def _on_regar_manual_clicked(self):
@@ -942,7 +1053,6 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
         self._min_sesion = None
         self._max_sesion = None
         self._humedad_anterior = None
-        self.kpi_estabilidad.set_valor("—", "muestras en banda")
 
     def _on_pausa_grafica_cambiada(self, activa: bool):
         if hasattr(self, "act_pausa"):
@@ -951,14 +1061,14 @@ class IrrigationHMIMainWindow(QtWidgets.QMainWindow):
             self.act_pausa.blockSignals(False)
 
     def _seleccionar_estrategia_por_nombre(self, nombre: str):
-        idx = self.combo_estrategia.findText(nombre)
+        idx = self.combo_estrategia.findData(nombre)
         if idx >= 0:
             self.combo_estrategia.setCurrentIndex(idx)
         self._actualizar_panel_estrategias()
 
     def _actualizar_panel_estrategias(self):
         self.tab_estrategias.actualizar(
-            nombre_activa=self.combo_estrategia.currentText(),
+            nombre_activa=self.combo_estrategia.currentData() or self.combo_estrategia.currentText(),
             humedad_actual=self._humedad_actual,
             repositorio=self.repositorio,
         )

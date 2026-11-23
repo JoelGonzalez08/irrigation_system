@@ -29,6 +29,12 @@ class TelemetriaAgrupadaSchema(BaseModel):
     bomba_activa: Optional[bool] = None
     rssi_dbm: Optional[int] = None
     adc: Optional[float] = None
+    eco2: Optional[float] = None
+    tvoc: Optional[float] = None
+    aqi: Optional[int] = None
+    pwm_pct: Optional[int] = None
+    rpm_estimadas: Optional[float] = None
+    revoluciones_estimadas: Optional[float] = None
     ts_dispositivo: Optional[Union[int, float, str]] = None
 
 
@@ -36,4 +42,6 @@ class ComandoM2MSchema(BaseModel):
     """Formato de comando despachado desde el servidor hacia el actuador del ESP32."""
     accion: str = Field(description="ACTIVAR_RIEGO | REGAR | DETENER_RIEGO | CALIBRAR | REINICIAR")
     duracion_segundos: int = Field(default=10, ge=1, le=120)
+    potencia_pct: Optional[int] = Field(default=None, ge=0, le=100, description="PWM del L298N (0-100 %)")
+    rpm_objetivo: Optional[float] = Field(default=None, ge=0, description="RPM estimadas deseadas del JGA25-370 (lazo abierto)")
     origen: str = "SERVIDOR_CENTRAL"

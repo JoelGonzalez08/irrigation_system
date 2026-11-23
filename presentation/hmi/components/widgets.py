@@ -47,10 +47,11 @@ class MetricCard(QtWidgets.QFrame):
         "offline": "SIN DATOS",
     }
 
-    def __init__(self, titulo: str, valor_inicial: str, color: str, parent=None):
+    def __init__(self, titulo: str, valor_inicial: str, color: str, parent=None, tamano_valor: int = 20):
         super().__init__(parent)
         self.setObjectName("metricCard")
         self._color = color
+        self._tamano_valor = tamano_valor
         self.setMinimumHeight(78)
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -90,7 +91,7 @@ class MetricCard(QtWidgets.QFrame):
     def _aplicar_color_valor(self, color: Optional[str] = None):
         color = color or self._color
         self.lbl_valor.setStyleSheet(
-            f"font-size: 20px; font-weight: 800; color: {color}; font-family: {MONO_FONT_FAMILY};"
+            f"font-size: {self._tamano_valor}px; font-weight: 800; color: {color}; font-family: {MONO_FONT_FAMILY};"
         )
 
     def actualizar_valor(self, texto: str, color: Optional[str] = None):
@@ -108,6 +109,94 @@ class MetricCard(QtWidgets.QFrame):
 
     def actualizar_stats(self, texto: str):
         self.lbl_stats.setText(texto)
+
+
+class BarraHumedad(QtWidgets.QWidget):
+    """Barra horizontal con las zonas de humedad del suelo y un marcador del valor actual.
+
+    Zonas: crítica (< Hc), baja (Hc–Hmin), óptima (Hmin–Hmax) y exceso (> Hmax).
+    """
+
+    def __init__(self, hc: float, h_min: float, h_max: float, parent=None):
+        super().__init__(parent)
+        self.hc, self.h_min, self.h_max = float(hc), float(h_min), float(h_max)
+        # Escala centrada en la zona útil para que la banda óptima se distinga bien
+        self.escala_min = max(0.0, self.hc - 10.0)
+        self.escala_max = self.h_max + 10.0
+        self.valor: Optional[float] = None
+        self.setMinimumHeight(30)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+    def set_valor(self, valor: Optional[float]):
+        self.valor = valor
+        self.update()
+
+    def _x(self, v: float, ancho: float) -> float:
+        return max(0.0, min(1.0, (v - self.escala_min) / (self.escala_max - self.escala_min))) * ancho
+
+    def paintEvent(self, _evento):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        ancho, alto_barra, y0 = float(self.width()), 10.0, 4.0
+        tramos = (
+            (self.escala_min, self.hc, COLORS["red"]),
+            (self.hc, self.h_min, COLORS["yellow"]),
+            (self.h_min, self.h_max, COLORS["green"]),
+            (self.h_max, self.escala_max, COLORS["blue"]),
+        )
+        for ini, fin, color in tramos:
+            if fin <= ini:
+                continue
+            c = QtGui.QColor(color)
+            c.setAlpha(150)
+            p.fillRect(QtCore.QRectF(self._x(ini, ancho), y0, self._x(fin, ancho) - self._x(ini, ancho), alto_barra), c)
+
+        fuente = p.font()
+        fuente.setPointSizeF(7.5)
+        p.setFont(fuente)
+        p.setPen(QtGui.QColor(COLORS["subtext"]))
+        for v in sorted({self.hc, self.h_min, self.h_max}):
+            x = self._x(v, ancho)
+            p.drawText(QtCore.QRectF(x - 20, y0 + alto_barra + 1, 40, 12), QtCore.Qt.AlignCenter, f"{v:g}%")
+
+        if self.valor is not None:
+            x = self._x(self.valor, ancho)
+            p.setPen(QtGui.QPen(QtGui.QColor(COLORS["text"]), 2))
+            p.drawLine(QtCore.QPointF(x, y0 - 3), QtCore.QPointF(x, y0 + alto_barra + 3))
+        p.end()
+
+
+class PanelAccion(QtWidgets.QFrame):
+    """Tarjeta que explica en lenguaje claro qué está haciendo o hará el sistema."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("metricCard")
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(4)
+        self.lbl_titulo = QtWidgets.QLabel("QUÉ ESTÁ HACIENDO EL SISTEMA")
+        self.lbl_titulo.setObjectName("cardTitle")
+        layout.addWidget(self.lbl_titulo)
+        self.lbl_principal = QtWidgets.QLabel("Esperando datos del sensor…")
+        self.lbl_principal.setWordWrap(True)
+        layout.addWidget(self.lbl_principal)
+        self.lbl_secundario = QtWidgets.QLabel("")
+        self.lbl_secundario.setObjectName("cardDetalle")
+        self.lbl_secundario.setWordWrap(True)
+        layout.addWidget(self.lbl_secundario)
+        layout.addStretch(1)
+        self.set_texto("Esperando datos del sensor…", "", "neutral")
+
+    def set_texto(self, principal: str, secundario: str = "", nivel: str = "neutral"):
+        color = {
+            "ok": COLORS["green"], "warn": COLORS["yellow"], "critical": COLORS["red"],
+            "info": COLORS["blue"], "neutral": COLORS["text"],
+        }.get(nivel, COLORS["text"])
+        self.lbl_principal.setText(principal)
+        self.lbl_principal.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {color};")
+        self.lbl_secundario.setText(secundario)
+        self.lbl_secundario.setVisible(bool(secundario))
 
 
 class KpiTile(QtWidgets.QFrame):

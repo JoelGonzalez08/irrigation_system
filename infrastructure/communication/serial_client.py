@@ -51,12 +51,15 @@ class SerialCommunicationManager:
         port: str = "COM3",
         baudrate: int = 115200,
         timeout: float = 1.0,
-        on_lectura_valida: Optional[Callable[[LecturaSensor, str], None]] = None
+        on_lectura_valida: Optional[Callable[[LecturaSensor, str], None]] = None,
+        on_trama: Optional[Callable[[dict], None]] = None,
     ):
         self.port = port
         self.baudrate = baudrate
         self.timeout = timeout
         self.on_lectura_valida = on_lectura_valida
+        # Recibe cada trama JSON completa (p. ej. estado real de la bomba, PWM y RPM estimadas)
+        self.on_trama = on_trama
 
         self.serial_conn: Optional[serial.Serial] = None
         self._running = False
@@ -132,6 +135,11 @@ class SerialCommunicationManager:
                 data_cruda = json.loads(linea)
                 ahora_utc = datetime.now(timezone.utc)
                 data = {MAPEO_SINONIMOS.get(k.lower(), k.lower()): v for k, v in data_cruda.items()}
+                if self.on_trama:
+                    try:
+                        self.on_trama(dict(data))
+                    except Exception as e:
+                        logger.debug(f"Error en callback on_trama: {e}")
 
                 # Si el ESP32 envía cuentas ADC sin convertir a humedad, calcularla según calibración
                 if "adc" in data and "humedad_suelo" not in data:

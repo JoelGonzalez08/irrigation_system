@@ -400,8 +400,8 @@ def test_hmi_tabs_centrales_auditoria_cognitiva_y_hitl(hmi_window):
 
     assert ventana.tabs_centrales is not None
     assert ventana.tabs_centrales.count() == 3
-    assert "Telemetría" in ventana.tabs_centrales.tabText(0)
-    assert "Auditoría Cognitiva" in ventana.tabs_centrales.tabText(1)
+    assert "Gráfica" in ventana.tabs_centrales.tabText(0)
+    assert "Asistente" in ventana.tabs_centrales.tabText(1)
     assert "Estrategias" in ventana.tabs_centrales.tabText(2)
 
     # Emitir solicitud HITL por el bridge y comprobar que se activa la tarjeta y cambia a la pestaña 2
