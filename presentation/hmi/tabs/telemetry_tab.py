@@ -42,6 +42,24 @@ SERIES = {
 }
 
 
+class EjeHoraLocal(pg.DateAxisItem):
+    """Eje temporal que siempre muestra hora local legible (HH:MM o HH:MM:SS).
+
+    DateAxisItem cambia a formato de milisegundos ("06.000") cuando la ventana de
+    datos es de pocos segundos; para un operador eso no es legible.
+    """
+
+    def tickStrings(self, values, scale, spacing):
+        formato = "%H:%M" if spacing >= 60 else "%H:%M:%S"
+        textos = []
+        for v in values:
+            try:
+                textos.append(datetime.fromtimestamp(v).strftime(formato))
+            except (OverflowError, OSError, ValueError):
+                textos.append("")
+        return textos
+
+
 class TelemetryTabWidget(QtWidgets.QGroupBox):
     """Encapsula la gráfica interactiva en vivo, rango dinámico, tooltips y exportación."""
 
@@ -51,7 +69,7 @@ class TelemetryTabWidget(QtWidgets.QGroupBox):
     pausa_cambiada = QtCore.Signal(bool)
 
     def __init__(self, zona: Any, parent: Optional[QtWidgets.QWidget] = None):
-        super().__init__("Dinámica ambiental en tiempo real", parent)
+        super().__init__("Evolución reciente", parent)
         self.zona = zona
         self._serie_actual = "humedad_suelo"
         self._ventana_segundos = 300
@@ -114,7 +132,7 @@ class TelemetryTabWidget(QtWidgets.QGroupBox):
         layout.addLayout(barra)
 
         self.plot_widget = pg.PlotWidget(
-            axisItems={"bottom": pg.DateAxisItem(orientation="bottom")}
+            axisItems={"bottom": EjeHoraLocal(orientation="bottom")}
         )
         self.plot_widget.setLabel("left", "Humedad del suelo (%)")
         self.plot_widget.setLabel("bottom", "Hora local")
@@ -142,24 +160,25 @@ class TelemetryTabWidget(QtWidgets.QGroupBox):
             angle=0,
             movable=False,
             pen=pg.mkPen(color=COLORS["red"], width=1.4, style=QtCore.Qt.DashLine),
-            label="Hc",
-            labelOpts={"position": 0.06, "color": COLORS["red"]},
+            label=(f"Hc = Hmin {self.zona.hc:g}%" if abs(self.zona.hc - self.zona.h_min) < 0.05
+                   else f"Hc {self.zona.hc:g}%"),
+            labelOpts={"position": 0.94, "color": COLORS["red"], "anchors": [(1, 1), (1, 1)]},
         )
         self.linea_hmin = pg.InfiniteLine(
             pos=self.zona.h_min,
             angle=0,
             movable=False,
             pen=pg.mkPen(color=COLORS["green"], width=1.0, style=QtCore.Qt.DotLine),
-            label="Hmin",
-            labelOpts={"position": 0.06, "color": COLORS["green"]},
+            label=(None if abs(self.zona.hc - self.zona.h_min) < 0.05 else f"Hmin {self.zona.h_min:g}%"),
+            labelOpts={"position": 0.06, "color": COLORS["green"], "anchors": [(0, 0), (0, 0)]},
         )
         self.linea_hmax = pg.InfiniteLine(
             pos=self.zona.h_max,
             angle=0,
             movable=False,
             pen=pg.mkPen(color=COLORS["green"], width=1.0, style=QtCore.Qt.DotLine),
-            label="Hmax",
-            labelOpts={"position": 0.06, "color": COLORS["green"]},
+            label=f"Hmax {self.zona.h_max:g}%",
+            labelOpts={"position": 0.06, "color": COLORS["green"], "anchors": [(0, 1), (0, 1)]},
         )
         for linea in (self.linea_hc, self.linea_hmin, self.linea_hmax):
             self.plot_widget.addItem(linea)

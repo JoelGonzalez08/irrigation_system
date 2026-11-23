@@ -87,6 +87,13 @@ def main():
     if args.port:
         # Modo Hardware Físico: Conexión Serial con el ESP32 real de Álvaro
         estado_cache = {"zona_id": "ZONA-01"}
+        # Datos del nodo que no son lecturas de sensor (solo para mostrar en la HMI)
+        extras_nodo: dict = {}
+
+        def on_trama_serial(trama: dict):
+            for clave in ("bomba_activa", "pwm_pct", "rpm_estimadas", "revoluciones_estimadas", "eco2", "tvoc", "aqi"):
+                if clave in trama:
+                    extras_nodo[clave] = trama[clave]
 
         def on_lectura_serial(lectura: LecturaSensor, zona_id: str):
             repo.guardar_lectura(lectura, zona_id=zona_id)
@@ -94,12 +101,13 @@ def main():
             estado_cache[lectura.tipo_variable] = lectura.valor
             estado_cache["sensor_id"] = lectura.sensor_id
             controlador.recibir_telemetria(dict(estado_cache))
-            bridge.emitir_telemetria(dict(estado_cache))
+            bridge.emitir_telemetria({**estado_cache, **extras_nodo})
 
         serial_client = SerialCommunicationManager(
             port=args.port,
             baudrate=args.baud,
-            on_lectura_valida=on_lectura_serial
+            on_lectura_valida=on_lectura_serial,
+            on_trama=on_trama_serial,
         )
         # Conectar el actuador para que los comandos de riego vayan físicamente al ESP32 por USB
         bomba.comando_callback = lambda cmd, dur: serial_client.enviar_comando(cmd, dur)

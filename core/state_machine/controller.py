@@ -85,6 +85,8 @@ class ControladorRiego:
         self.tasa_desecacion_actual: Optional[float] = None
         self.ultimo_resultado_ciclo: Optional[Dict[str, Any]] = None
         self.ultimo_diagnostico: Optional[Dict[str, Any]] = None
+        # Última decisión evaluada en modo automático (para explicarla en la HMI)
+        self.ultima_decision: Optional[Dict[str, Any]] = None
         self.humedad_pre_riego: Optional[float] = None
         self.ultimo_volumen_riego_ml: Optional[float] = None
         self.ultima_verificacion_post_riego: Optional[Dict[str, Any]] = None
@@ -514,12 +516,14 @@ class ControladorRiego:
                     except Exception:
                         pass
                 self.subestado_auto = SubestadoAutomatico.MONITOREANDO
-                return DecisionRiego(
+                rechazo = DecisionRiego(
                     requiere_riego=False,
                     motivo=f"Rechazado por guardrail: {motivo_invalidez}",
                     estrategia=decision.estrategia,
                     codigo_decision="BLOQUEO_SATURACION" if "saturación" in motivo_invalidez else "NO_REGAR",
                 )
+                self._registrar_ultima_decision(rechazo, hum_suelo)
+                return rechazo
 
             if "PREDICTIVA" in decision.estrategia:
                 self.subestado_auto = SubestadoAutomatico.RIEGO_PREDICTIVO
@@ -530,7 +534,20 @@ class ControladorRiego:
         else:
             self.subestado_auto = SubestadoAutomatico.MONITOREANDO
 
+        self._registrar_ultima_decision(decision, hum_suelo)
         return decision
+
+    def _registrar_ultima_decision(self, decision: DecisionRiego, humedad: float):
+        """Guarda un resumen serializable de la última decisión automática."""
+        self.ultima_decision = {
+            "requiere_riego": bool(decision.requiere_riego),
+            "motivo": str(getattr(decision, "motivo", "") or ""),
+            "estrategia": str(getattr(decision, "estrategia", "") or ""),
+            "codigo": str(getattr(decision, "codigo_decision", "") or ""),
+            "duracion_segundos": getattr(decision, "duracion_segundos", None),
+            "humedad": float(humedad),
+            "fecha_hora": datetime.now(timezone.utc).isoformat(),
+        }
 
     def _obtener_volumen_acumulado_hoy(self) -> float:
         """Calcula el volumen de agua (mL) acumulado en el día actual para el guardrail E12."""
@@ -750,4 +767,5 @@ class ControladorRiego:
             "volumen_acumulado_hoy_ml": round(self.volumen_acumulado_hoy_ml, 2),
             "ultima_verificacion_post_riego": self.ultima_verificacion_post_riego,
             "ultimo_diagnostico": self.ultimo_diagnostico,
+            "ultima_decision": self.ultima_decision,
         }

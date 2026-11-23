@@ -23,6 +23,18 @@ NIVELES_LOG = {
 }
 
 
+# Nombre interno de la estrategia -> nombre para el operador
+NOMBRES_ESTRATEGIA = {
+    "UMBRAL_FIJO": "Por umbral (simple)",
+    "PROGRAMADA_HORARIO": "Por horario (6:00 y 18:00)",
+    "PREDICTIVA_RAG": "Inteligente (predictiva)",
+}
+
+
+def nombre_estrategia(tipo: str) -> str:
+    return NOMBRES_ESTRATEGIA.get(str(tipo), str(tipo).replace("_", " ").capitalize() or "Sin estrategia")
+
+
 class ControlPanelWidget(QtWidgets.QGroupBox):
     """Panel derecho de operación manual, estrategia y parada de emergencia."""
 
@@ -63,13 +75,16 @@ class ControlPanelWidget(QtWidgets.QGroupBox):
         self.btn_toggle_modo.setToolTip("Conmutar entre operación automática y manual")
         controles.addWidget(self.btn_toggle_modo)
 
-        controles.addWidget(QtWidgets.QLabel("Estrategia activa"))
+        controles.addWidget(QtWidgets.QLabel("Cómo decide cuándo regar"))
         self.combo_estrategia = QtWidgets.QComboBox()
         self.combo_estrategia.setMinimumHeight(30)
-        self.combo_estrategia.setToolTip("Algoritmo de decisión de riego")
-        self.combo_estrategia.addItems(
-            ["UMBRAL_FIJO", "PROGRAMADA_HORARIO", "PREDICTIVA_RAG"]
+        self.combo_estrategia.setToolTip(
+            "Por umbral: riega cuando la humedad baja del mínimo.\n"
+            "Por horario: riega a horas fijas si el suelo no está húmedo.\n"
+            "Inteligente: estima cuánta agua hace falta y cuándo, con fórmulas FAO-56."
         )
+        for tipo in ("UMBRAL_FIJO", "PROGRAMADA_HORARIO", "PREDICTIVA_RAG"):
+            self.combo_estrategia.addItem(NOMBRES_ESTRATEGIA[tipo], tipo)
         controles.addWidget(self.combo_estrategia)
 
         separador = QtWidgets.QFrame()
@@ -79,7 +94,7 @@ class ControlPanelWidget(QtWidgets.QGroupBox):
 
         fila_duracion = QtWidgets.QHBoxLayout()
         fila_duracion.setSpacing(6)
-        self.lbl_duracion = QtWidgets.QLabel("Duración")
+        self.lbl_duracion = QtWidgets.QLabel("Riego manual")
         self.lbl_duracion.setObjectName("cardDetalle")
         self.lbl_duracion.setToolTip(
             f"Rango permitido: {self.zona.t_min}–{self.zona.t_max} s"
@@ -101,10 +116,10 @@ class ControlPanelWidget(QtWidgets.QGroupBox):
         controles.addWidget(self.lbl_volumen_estimado)
         self.actualizar_volumen_estimado()
 
-        self.btn_regar_manual = QtWidgets.QPushButton("Activar Riego Manual")
+        self.btn_regar_manual = QtWidgets.QPushButton("Regar ahora")
         self.btn_regar_manual.setEnabled(False)
         self.btn_regar_manual.setMinimumHeight(32)
-        self.btn_regar_manual.setToolTip("Requiere modo manual y confirmación")
+        self.btn_regar_manual.setToolTip("Disponible en modo manual; pide confirmación")
         controles.addWidget(self.btn_regar_manual)
 
         self.btn_detener_riego = QtWidgets.QPushButton("Detener Riego")
@@ -114,32 +129,19 @@ class ControlPanelWidget(QtWidgets.QGroupBox):
         self.btn_detener_riego.setToolTip("Cortar el riego manual en curso")
         controles.addWidget(self.btn_detener_riego)
 
-        sep_hid = QtWidgets.QFrame()
-        sep_hid.setFrameShape(QtWidgets.QFrame.HLine)
-        sep_hid.setStyleSheet(f"color: {COLORS['surface1']}; margin-top: 4px;")
-        controles.addWidget(sep_hid)
-
-        lbl_ficha = QtWidgets.QLabel(
-            f"<div style='color:{COLORS['subtext']}; font-size:10px; line-height:1.45;'>"
-            f"<b style='color:{COLORS['blue']};'>FICHA HIDRÁULICA ACTIVA</b><br>"
-            f"• Suelo: Franco-Arenoso<br>"
-            f"• &theta;<sub>FC</sub>={self.zona.theta_fc*100:.0f}% · &theta;<sub>WP</sub>={self.zona.theta_wp*100:.0f}% · H<sub>c</sub>={self.zona.hc:.0f}%<br>"
-            f"• TAW={self.zona.taw_mm:.0f} mm · RAW={self.zona.raw_mm:.0f} mm<br>"
-            f"• I<sub>b</sub>={self.zona.ib_mm_h:.0f} mm/h · &Delta;<sub>min</sub>={self.zona.delta_min_min:.1f} min<br>"
-            f"• Caudal Q={self.zona.q_ml_s:.0f} mL/s · t<sub>0</sub>=1.5 s"
-            f"</div>"
-        )
-        lbl_ficha.setWordWrap(True)
-        controles.addWidget(lbl_ficha)
+        self.lbl_ayuda_manual = QtWidgets.QLabel("Para regar a mano, primero cambia a modo manual.")
+        self.lbl_ayuda_manual.setObjectName("cardDetalle")
+        self.lbl_ayuda_manual.setWordWrap(True)
+        controles.addWidget(self.lbl_ayuda_manual)
 
         controles.addStretch(1)
         scroll.setWidget(contenido)
         layout.addWidget(scroll, 1)
 
-        self.btn_emergencia = QtWidgets.QPushButton("PARADA DE EMERGENCIA [E-STOP]")
+        self.btn_emergencia = QtWidgets.QPushButton("PARADA DE EMERGENCIA")
         self.btn_emergencia.setObjectName("btnEmergencia")
         self.btn_emergencia.setMinimumHeight(38)
-        self.btn_emergencia.setToolTip("Detiene la bomba de inmediato y bloquea el sistema")
+        self.btn_emergencia.setToolTip("E-STOP: detiene la bomba de inmediato y bloquea el sistema")
         layout.addWidget(self.btn_emergencia)
 
         self.btn_reset_emergencia = QtWidgets.QPushButton("Restablecer Parada")
@@ -180,7 +182,8 @@ class BitacoraPanelWidget(QtWidgets.QGroupBox):
         barra = QtWidgets.QHBoxLayout()
         barra.setSpacing(6)
 
-        barra.addWidget(QtWidgets.QLabel("Filtrar"))
+        self.lbl_filtro = QtWidgets.QLabel("Filtrar")
+        barra.addWidget(self.lbl_filtro)
         self.combo_filtro_log = QtWidgets.QComboBox()
         self.combo_filtro_log.addItems(
             ["Todos", "Riego", "FSM", "Sistema", "Errores"]
@@ -279,7 +282,10 @@ class BitacoraPanelWidget(QtWidgets.QGroupBox):
         self._bitacora_visible = bool(visible)
         self.txt_log.setVisible(self._bitacora_visible)
         self.setMaximumHeight(self._altura_log if self._bitacora_visible else 72)
-        self.btn_colapsar_log.setText("Ocultar" if self._bitacora_visible else "Mostrar")
+        self.btn_colapsar_log.setText("Ocultar" if self._bitacora_visible else "Mostrar bitácora")
+        for w in (self.lbl_filtro, self.combo_filtro_log, self.chk_autoscroll,
+                  self.btn_copiar_log, self.btn_limpiar_log, self.btn_exportar_log):
+            w.setVisible(self._bitacora_visible)
         self.visibilidad_cambiada.emit(self._bitacora_visible)
 
     def copiar(self):

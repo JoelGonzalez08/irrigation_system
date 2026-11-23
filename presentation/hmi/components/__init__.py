@@ -8,12 +8,13 @@ from .login import (
     sanitizar_usuario,
     validar_credenciales,
 )
-from .panels import BitacoraPanelWidget, ControlPanelWidget
-from .widgets import Banner, KpiTile, MetricCard, StatusBadge, Toast
+from .panels import NOMBRES_ESTRATEGIA, BitacoraPanelWidget, ControlPanelWidget, nombre_estrategia
+from .widgets import Banner, BarraHumedad, KpiTile, MetricCard, PanelAccion, StatusBadge, Toast
 
 __all__ = [
     "AuthService",
     "Banner",
+    "BarraHumedad",
     "BitacoraPanelWidget",
     "ControlPanelWidget",
     "DEMO_PASS",
@@ -21,8 +22,11 @@ __all__ = [
     "KpiTile",
     "LoginDialog",
     "MetricCard",
+    "PanelAccion",
     "StatusBadge",
     "Toast",
     "sanitizar_usuario",
     "validar_credenciales",
+    "NOMBRES_ESTRATEGIA",
+    "nombre_estrategia",
 ]

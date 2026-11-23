@@ -357,9 +357,9 @@ def construir_estilo() -> str:
             color: #ffffff;
             font-size: 11px;
             font-weight: 900;
-            letter-spacing: 0.8px;
+            letter-spacing: 0.4px;
             border-radius: 4px;
-            padding: 10px 14px;
+            padding: 10px 6px;
             border: 1px solid {c['maroon']};
         }}
         QPushButton#btnEmergencia:hover:!disabled {{
